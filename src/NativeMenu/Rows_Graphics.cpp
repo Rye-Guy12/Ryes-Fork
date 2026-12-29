@@ -38,13 +38,13 @@ namespace NativeMenu
 	std::vector<Row> GraphicsRows()
 	{
 		std::vector<Row> rows{
-			NATIVE_MENU_HEADING(T(TKEY("heading"), "Bottled Shaders")),
+			NATIVE_MENU_HEADING(T(TKEY("heading"), "Ryes Fork")),
 
-			Button(T(TKEY("open_menu"), "Open Bottled Shaders Menu"), &OpenCommunityShadersMenu,
-				T(TKEY("open_menu_desc"), "Opens the full Bottled Shaders settings window.")),
+			Button(T(TKEY("open_menu"), "Open Ryes Fork Menu"), &OpenCommunityShadersMenu,
+				T(TKEY("open_menu_desc"), "Opens the full Ryes Fork settings window.")),
 
 			Button(T(TKEY("hotkey"), "Menu Hotkey"), &RebindMenuHotkey,
-				T(TKEY("hotkey_desc"), "Select this, then press the key or combo that opens the Bottled Shaders menu."),
+				T(TKEY("hotkey_desc"), "Select this, then press the key or combo that opens the Ryes Fork menu."),
 				nullptr, &GetMenuHotkeyText),
 		};
 

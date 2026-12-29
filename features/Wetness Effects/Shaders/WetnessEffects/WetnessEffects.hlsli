@@ -7,6 +7,7 @@
 #include "Common/Random.hlsli"
 #include "Common/Shading.hlsli"
 #include "Common/SharedData.hlsli"
+#include "RyesFork/Weather.hlsli"
 #include "WetnessEffects/optimized-ggx.hlsli"
 
 namespace WetnessEffects
@@ -689,7 +690,8 @@ namespace WetnessEffects
 		float shoreFactor = saturate(1.0 - (wetnessDistToWater / SharedData::wetnessEffectsSettings.ShoreRange));
 		float shoreFactorAlbedo = (worldPosition.z < waterHeight) ? 1.0 : shoreFactor;
 		// LOD land is never wet, so shores dry out over the last SHORE_EDGE_FADE units of the loaded cells.
-		float2 loadedOffset = abs(worldPosition.xy + SharedData::GetWorldEyePosition().xy - SharedData::wetnessEffectsSettings.LoadedArea.xy);
+		float3 absolutePosition = worldPosition + SharedData::GetWorldEyePosition();
+		float2 loadedOffset = abs(absolutePosition.xy - SharedData::wetnessEffectsSettings.LoadedArea.xy);
 		float loadedEdge = SharedData::wetnessEffectsSettings.LoadedArea.z - max(loadedOffset.x, loadedOffset.y);
 		float maxShoreWetness = SharedData::wetnessEffectsSettings.MaxShoreWetness * smoothstep(0.0, SHORE_EDGE_FADE, loadedEdge);
 
@@ -697,13 +699,14 @@ namespace WetnessEffects
 		float minWetnessAngle = saturate(max(minWetnessValue, vertexNormal.z));
 		float flatnessAmount = smoothstep(SharedData::wetnessEffectsSettings.PuddleMaxAngle, 1.0, minWetnessAngle);
 
-		float dryRainWetness = max(SharedData::wetnessEffectsSettings.Wetness * minWetnessAngle * SharedData::wetnessEffectsSettings.MaxRainWetness, 0.0);
-		if (rainWetnessOverride >= 0.0) {
-			dryRainWetness = rainWetnessOverride;
-		}
-		dryRainWetness += rainWetnessAdd;
-		float dryPuddleWetness = enablePuddleEffects ? SharedData::wetnessEffectsSettings.PuddleWetness * minWetnessAngle : 0.0;
-		[branch] if (SharedData::wetnessEffectsSettings.Raining <= 0.0 && SharedData::wetnessEffectsSettings.PuddleMinWetness >= 0.0 && max(shoreFactor * maxShoreWetness, dryRainWetness) == 0.0 && dryPuddleWetness == 0.0)
+		// Share one rain sample between the dry shortcut, the remaining film and live impacts.
+		float localRain, localFilm;
+		RyesForkWeather::SurfaceState(absolutePosition.xy, localRain, localFilm);
+		float retention = RyesForkWeather::RetentionBias(absolutePosition.z);
+		float filmWetness = RyesForkWeather::RetainedWetness(SharedData::wetnessEffectsSettings.Wetness * localFilm, retention) * minWetnessAngle * SharedData::wetnessEffectsSettings.MaxRainWetness;
+		float puddleWetness = enablePuddleEffects ? RyesForkWeather::RetainedWetness(SharedData::wetnessEffectsSettings.PuddleWetness * localFilm, retention) * minWetnessAngle : 0.0;
+		float dryRainWetness = (rainWetnessOverride >= 0.0 ? rainWetnessOverride * localFilm : max(filmWetness, 0.0)) + rainWetnessAdd;
+		[branch] if (SharedData::wetnessEffectsSettings.Raining * localRain <= 0.0 && SharedData::wetnessEffectsSettings.PuddleMinWetness >= 0.0 && max(shoreFactor * maxShoreWetness, dryRainWetness) == 0.0 && puddleWetness == 0.0)
 		{
 			state.normal = normalize(shadingNormal);
 			state.glossinessAlbedo = max(0.0, shoreFactorAlbedo * maxShoreWetness);
@@ -722,7 +725,7 @@ namespace WetnessEffects
 			float impactCoverage = wallRainActive ? smoothstep(0.5, 0.9, vertexNormal.z) : 1.0;
 			bool shouldCalculateRaindrops = (vertexNormal.z > 0.0) &&
 			                                (impactCoverage > 0.0) &&
-			                                (SharedData::wetnessEffectsSettings.Raining > 0.0) &&
+			                                (SharedData::wetnessEffectsSettings.Raining * localRain > 0.0) &&
 			                                (SharedData::wetnessEffectsSettings.EnableRaindropFx) &&
 			                                (wetnessOcclusion > SPLASH_OCCLUSION_CUTOFF) && (calculateRipples || calculateSplashes);
 
@@ -730,20 +733,16 @@ namespace WetnessEffects
 			{
 				float3 impactPosition = enablePuddleEffects ? puddlePosition : ripplePosition;
 				raindropInfo = GetRainDrops(impactPosition, SharedData::wetnessEffectsSettings.Time, float3(0, 0, 1), state.rippleLens, flatnessAmount, float2(0, 0), calculateRipples, calculateSplashes);
-				raindropInfo.w *= impactCoverage;
+				raindropInfo.xyz = lerp(float3(0, 0, 1), raindropInfo.xyz, localRain);
+				state.rippleLens *= localRain;
+				raindropInfo.w *= impactCoverage * localRain;
 			}
 
-			float rainWetness = SharedData::wetnessEffectsSettings.Wetness * minWetnessAngle * SharedData::wetnessEffectsSettings.MaxRainWetness;
-			rainWetness = max(rainWetness, raindropInfo.w);
-			if (rainWetnessOverride >= 0.0) {
-				rainWetness = rainWetnessOverride;
-			}
-			rainWetness += rainWetnessAdd;
+			float rainWetness = rainWetnessOverride >= 0.0 ? dryRainWetness : max(filmWetness, raindropInfo.w) + rainWetnessAdd;
 
 			float shoreWetness = shoreFactor * maxShoreWetness;
 			float wetness = max(shoreWetness, rainWetness);
 
-			float puddleWetness = enablePuddleEffects ? SharedData::wetnessEffectsSettings.PuddleWetness * minWetnessAngle : 0.0;
 			float puddle = wetness;
 
 			if (enablePuddleEffects && (wetness > 0.0 || puddleWetness > 0.0)) {
@@ -779,7 +778,7 @@ namespace WetnessEffects
 			state.normal = normalize(lerp(shadingNormal, rippleNormal, puddleCoverage));
 
 			if (enableRainFlowEffects) {
-				float rainFlowBlend = GetWallRainFlowBlend(worldPosition, vertexNormal, wetnessOcclusion, nearFactor) * beadCoverage;
+				float rainFlowBlend = GetWallRainFlowBlend(worldPosition, vertexNormal, wetnessOcclusion, nearFactor) * beadCoverage * localRain;
 				[branch] if (rainFlowBlend > 0.0 && worldPosition.z > waterHeight)
 				{
 					state.normal = normalize(state.normal - rainFlow.gradient * rainFlowBlend);

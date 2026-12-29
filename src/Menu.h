@@ -487,6 +487,7 @@ public:
 		bool UseResolutionFont = true;                                                                                       // When true, runtime font size scales with screen resolution; when persisted to theme files, FontSize is zeroed for backward compatibility
 		ThemeSettings Theme;
 		std::string SelectedThemePreset = "";     // Currently selected theme preset (empty = custom/user theme)
+		bool RyesForkAppearanceInitialized = false;
 		std::string LastSettingsSection;       // Settings section the Go To index asks for (SettingsSectionIds)
 	};
 	/** @brief Gets the current theme settings */

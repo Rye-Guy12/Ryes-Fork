@@ -1,22 +1,35 @@
-[![Latest Release](https://img.shields.io/github/v/release/community-shaders/skyrim-community-shaders)](https://github.com/community-shaders/skyrim-community-shaders/releases)
-[![License](https://img.shields.io/github/license/community-shaders/skyrim-community-shaders)](./COPYING.txt)
-[![Last Commit](https://img.shields.io/github/last-commit/community-shaders/skyrim-community-shaders)](https://github.com/community-shaders/skyrim-community-shaders/commits)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/community-shaders/skyrim-community-shaders/release-build.yaml?event=release)](https://github.com/community-shaders/skyrim-community-shaders/actions)
-[![Discord](https://img.shields.io/discord/1080142797870485606?label=discord&logo=discord&color=5865F2)](https://discord.com/invite/nkrQybAsyy)
-[![Open Issues](https://img.shields.io/github/issues/community-shaders/skyrim-community-shaders)](https://github.com/community-shaders/skyrim-community-shaders/issues)
-[![Contributors](https://img.shields.io/github/contributors/community-shaders/skyrim-community-shaders)](https://github.com/community-shaders/skyrim-community-shaders/graphs/contributors)
-[![Stars](https://img.shields.io/github/stars/community-shaders/skyrim-community-shaders?style=social)](https://github.com/community-shaders/skyrim-community-shaders/stargazers)
+# Ryes Fork
 
-![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/community-shaders/skyrim-community-shaders?utm_source=oss&utm_medium=github&utm_campaign=community-shaders%2Fskyrim-community-shaders&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)
+Ryes Fork is a Skyrim graphics plugin built on [Bottled Shaders](https://github.com/InTheBottle/Bottled-Shaders) and [Community Shaders](https://github.com/community-shaders/skyrim-community-shaders). Development happens on [`dev`](https://github.com/Rye-Guy12/Ryes-Fork/tree/dev). This build integrates the Bottled 2.2.0 renderer.
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/doodlum/skyrim-community-shaders)
+## Using Ryes Fork
 
-# Bottled Shaders
+- **Microgeometry** adds close-range surface detail to matching Vyrthland AIO PBR 2K materials. Open **World → Materials → Microgeometry** to adjust stone, earth, woodland and sand separately.
+- **Weather Director** adds moving rain fronts and temperature-dependent drying. **Experimental → Weather Director** also offers optional control of Skyrim weather selection.
+- **Workbench** groups the in-game controls by category. Press **End** to open it with the default key binding. Select the Ryes Fork wordmark to open the menu commands.
 
-SKSE core plugin for community-driven advanced graphics modifications.
+Enable one shader suite at a time. Ryes Fork keeps the `CommunityShaders.dll` plugin filename and shared settings paths. Disable Bottled Shaders and its standalone Vyrthland Microgeometry overlay when testing this build. Keep the Vyrthland textures installed.
 
-[Nexus](https://www.nexusmods.com/skyrimspecialedition/mods/86492)
-[User Wiki](https://modding.wiki/en/skyrim/developers/community-shaders)
+See the [feature and verification notes](Ryes-Fork.md), [installation guide](package/Ryes-Fork.txt) and [license](COPYING.txt).
+
+## Working on dev
+
+Clone this fork once with its pinned dependencies.
+
+```sh
+git clone --branch dev --single-branch --recurse-submodules https://github.com/Rye-Guy12/Ryes-Fork.git
+cd Ryes-Fork
+```
+
+For an existing checkout, save or commit any edits before updating. Pull the fork and refresh its submodules.
+
+```sh
+git switch dev
+git pull --ff-only origin dev
+git submodule update --init --recursive
+```
+
+After testing a change, stage the files you changed, review `git diff --cached`, commit and push to `origin dev`. The upstream projects have their own development histories. Pull this fork for normal work.
 
 ## Requirements
 
@@ -53,18 +66,9 @@ Install them manually only if you want them in everywhere.
 
 ## Build Instructions
 
-### Clone the Repository with submodules
-
-To clone the repository with all submodules, run the following command in your terminal:
-
-```bash
-git clone https://github.com/community-shaders/skyrim-community-shaders.git --recursive
-cd skyrim-community-shaders
-```
-
 ### Visual Studio build
 
-To build the project, just open `./skyrim-community-shaders` with Visual Studio's "Open Folder" feature. (Ensure you have `CMake Tools for Windows` selected when installing VS)
+To build the project, just open `./Ryes-Fork` with Visual Studio's "Open Folder" feature. (Ensure you have `CMake Tools for Windows` selected when installing VS)
 
 Follow the prompts to `Configure` and `Build` the project.
 It should generate the AIO package in the `./build/ALL/aio` folder by default.

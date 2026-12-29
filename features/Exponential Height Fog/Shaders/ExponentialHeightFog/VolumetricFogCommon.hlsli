@@ -4,6 +4,7 @@
 #include "Common/ColorManagement.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/SharedData.hlsli"
+#include "RyesFork/Weather.hlsli"
 
 namespace ExponentialHeightFog
 {
@@ -228,7 +229,8 @@ namespace ExponentialHeightFog
 		const float localDensity =
 			(fogDensity * exp2(-exponent) + fogDensity2 * exp2(-exponent2)) *
 			EvaluateHeightFogNoiseModulation(positionWS, cameraWS);
-		return max(localDensity * SharedData::exponentialHeightFogSettings.volumetricFogExtinctionScale * 0.5f, 0.0f);
+		float rainDensity = RyesForkWeather::RainCurtainDensity(positionWS + cameraWS);
+		return max((localDensity * 0.5f + rainDensity) * SharedData::exponentialHeightFogSettings.volumetricFogExtinctionScale, 0.0f);
 	}
 
 	float EvaluateFogExtinctionSegment(float nearDistance, float farDistance, float3 positionWS, float3 cameraWS)

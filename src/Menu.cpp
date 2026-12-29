@@ -207,7 +207,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	RequireShiftToDock,
 	UseResolutionFont,
 	Theme,
-	SelectedThemePreset)
+	SelectedThemePreset,
+	RyesForkAppearanceInitialized)
 
 namespace
 {
@@ -520,18 +521,12 @@ void Menu::Load(json& o_json)
 		logger::info("Loaded legacy Theme data from config (no SelectedThemePreset)");
 	}
 
-	// Apply Default Dark theme on first launch if no theme is selected
-	if (!settings.FirstTimeSetupCompleted && settings.SelectedThemePreset.empty()) {
-		// Ensure default themes are created/available
+	// Migrate the stock palette once. Explicit named and legacy custom palettes keep their selection.
+	const bool migratePalette = !settings.RyesForkAppearanceInitialized &&
+		(settings.SelectedThemePreset == "Default" || (settings.SelectedThemePreset.empty() && !o_json.contains("Theme")));
+	if (migratePalette) {
 		CreateDefaultThemes();
-
-		// Load the Default Dark theme and mark it as selected to prevent override
-		if (LoadThemePreset("Default")) {
-			settings.SelectedThemePreset = "Default";  // Mark as selected to prevent State::LoadTheme override
-			logger::info("Applied Default Dark theme on first launch");
-		} else {
-			logger::warn("Failed to load Default Dark theme on first launch");
-		}
+		settings.RyesForkAppearanceInitialized = LoadThemePreset("RyesFork");
 	} else if (!settings.SelectedThemePreset.empty()) {
 		// Load the previously selected theme preset (including custom themes)
 		if (LoadThemePreset(settings.SelectedThemePreset)) {
@@ -543,6 +538,8 @@ void Menu::Load(json& o_json)
 			}
 		}
 	}
+	if (!migratePalette)
+		settings.RyesForkAppearanceInitialized = true;
 }
 
 void Menu::Save(json& o_json)
@@ -839,7 +836,7 @@ void Menu::Init()
 }
 
 /**
- * @brief Main UI rendering coordinator for the Bottled Shaders menu
+ * @brief Main UI rendering coordinator for the main menu
  *
  * This method serves as the primary entry point for rendering the entire menu interface.
  * It handles window setup, docking configuration, and delegates rendering to specialized
@@ -884,7 +881,7 @@ void Menu::DrawSettings()
 	auto expectedTag = std::format("v{}", versionStr);
 	auto displayTitle = Plugin::BUILD_DESCRIBE == expectedTag ? I18n::GetSingleton()->Format("menu.window_title", { { "name", std::string(Plugin::DISPLAY_NAME) }, { "version", versionStr } }, "{name} {version}") : I18n::GetSingleton()->Format("menu.window_title_dev", { { "name", std::string(Plugin::DISPLAY_NAME) }, { "version", versionStr }, { "build", Util::GetBuildLabel() } }, "{name} {version} {build}");
 	// Use ### to keep a stable window ID regardless of the title text, preserving docking state
-	auto title = std::format("{}###CommunityShaders", displayTitle);
+	auto title = std::format("{}###RyesForkLibrary", displayTitle);
 
 	// The title bar only shows while docked; the window cannot be asked before it begins, so last frame's state stands in
 	static bool wasDocked = false;
@@ -893,17 +890,23 @@ void Menu::DrawSettings()
 		windowFlags |= ImGuiWindowFlags_NoTitleBar;
 
 	bool keepOpen = true;
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, RyesForkTemplate::frame);
+	ImGui::PushStyleColor(ImGuiCol_Border, RyesForkTemplate::border);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, RyesForkTemplate::rounding * Util::GetUIScale());
 	Util::BeginWithRoundedClose(title.c_str(), &keepOpen, windowFlags);
+	ImGui::PopStyleVar();
+	ImGui::PopStyleColor(2);
 	if (!keepOpen)
 		Close();
 	{
 		const bool isDocked = ImGui::IsWindowDocked();
 		wasDocked = isDocked;
 
-		// Before anything draws, so a shortcut's request reaches the header and feature list this frame.
+		static auto section = RyesForkTemplate::Section::Experimental;
 		DispatchShortcuts();
-
-		MenuHeaderRenderer::RenderHeader(isDocked);
+		if (!pendingFeatureSelection.empty() || focusFeatureSearch)
+			section = RyesForkTemplate::Section::Library;
+		MenuHeaderRenderer::RenderHeader(section);
 		Util::DrawRecacheBanner();
 
 		const float footerHeight = settings.Theme.ShowFooter ? StatusBarRenderer::GetHeight() : 0.0f;
@@ -922,16 +925,20 @@ void Menu::DrawSettings()
 					undoHistory.Watch(MakeMenuFeatureUndoTarget(feat)); },
 			.runFeatureCommand = [this](Feature* feat, const std::function<void()>& command) { undoHistory.Change(MakeMenuFeatureUndoTarget(feat), command); },
 		};
-		FeatureListRenderer::RenderFeatureList(
-			selectedMenu,
-			featureSearch,
-			focusFeatureSearch,
-			pendingFeatureSelection,
-			categoryExpansionStates,
-			[&]() { DrawGeneralSettings(); },
-			[&]() { DrawAdvancedSettings(); },
-			footerHeight,
-			listHooks);
+		if (section == RyesForkTemplate::Section::Library) {
+			FeatureListRenderer::RenderFeatureList(
+				selectedMenu,
+				featureSearch,
+				focusFeatureSearch,
+				pendingFeatureSelection,
+				categoryExpansionStates,
+				[&]() { DrawGeneralSettings(); },
+				[&]() { DrawAdvancedSettings(); },
+				footerHeight,
+				listHooks);
+		} else {
+			FeatureListRenderer::RenderTemplateSection(section, pendingFeatureSelection, footerHeight, listHooks);
+		}
 
 		if (settings.Theme.ShowFooter)
 			StatusBarRenderer::Render(shortcuts);
@@ -956,14 +963,15 @@ void Menu::ApplyWindowLayout()
 	resetLayout = false;
 	layoutChangeRequested = false;
 
+	const auto* viewport = ImGui::GetMainViewport();
+	const float margin = ThemeManager::Constants::SIDE_PANEL_MARGIN * Util::GetUIScale();
 	if (!sidePanelLayout) {
-		ImGui::SetNextWindowPos(Util::GetNativeViewportSizeScaled(0.5f), layoutCond, ImVec2(0.5f, 0.5f));
-		ImGui::SetNextWindowSize(Util::GetNativeViewportSizeScaled(ThemeManager::Constants::CENTERED_MENU_SIZE_RATIO), layoutCond);
+		const auto& area = viewport->WorkSize;
+		ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + area.x * 0.5f, viewport->WorkPos.y + area.y - margin), layoutCond, ImVec2(0.5f, 1.0f));
+		ImGui::SetNextWindowSize(ImVec2(area.x * 0.89f, area.y * 0.68f), layoutCond);
 		return;
 	}
 
-	const auto* viewport = ImGui::GetMainViewport();
-	const float margin = ThemeManager::Constants::SIDE_PANEL_MARGIN * Util::GetUIScale();
 	const float maxWidth = viewport->WorkSize.x * ThemeManager::Constants::SIDE_PANEL_MAX_SCREEN_SHARE;
 	const float minWidth = (std::min)(ImGui::GetFontSize() * ThemeManager::Constants::SIDE_PANEL_MIN_WIDTH_EM, maxWidth);
 	const float width = std::clamp(viewport->WorkSize.x * ThemeManager::Constants::SIDE_PANEL_WIDTH_RATIO, minWidth, maxWidth);

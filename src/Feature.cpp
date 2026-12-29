@@ -69,6 +69,8 @@
 #include "Features/WaterCustomization.h"
 #include "Features/WaterEffects.h"
 #include "Features/WetnessEffects.h"
+#include "Features/RyesForkWeather.h"
+#include "Features/Microgeometry.h"
 #include "Features/WindFeature.h"
 #include "I18n/I18n.h"
 #include "Menu.h"
@@ -134,7 +136,7 @@ void Feature::Load(json& o_json)
 					std::string minimalVersionString = Util::GetFormattedVersion(minimalFeatureVersion);
 
 					if (IsCore()) {
-						failedLoadedMessage = std::format("This feature is already included as part of the core Bottled Shaders installation. Uninstall this feature with your mod manager.");
+						failedLoadedMessage = std::format("This feature is already included as part of the core Ryes Fork installation. Uninstall this feature with your mod manager.");
 					} else if (majorVersionMismatch) {
 						failedLoadedMessage = std::format("{} {} is too old, major version incompatibility detected. Required: {}", GetShortName(), value, minimalVersionString);
 					} else {
@@ -232,6 +234,8 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::screenSpaceShadows,
 		&globals::features::extendedMaterials,
 		&globals::features::wetnessEffects,
+		&globals::features::ryesForkWeather,
+		&globals::features::microgeometry,
 		&globals::features::lightLimitFix,
 		&globals::features::dynamicCubemaps,
 		&globals::features::cloudShadows,

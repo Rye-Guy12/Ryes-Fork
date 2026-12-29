@@ -1,0 +1,52 @@
+Ryes Fork   |   Bottled 2.2.0   |   Microgeometry 0.1.0 alpha
+
+Ryes Fork is based on Bottled Shaders and Community
+Shaders. It uses the December 29, 2026 Bottle-Compendium source at
+37f048c6eefcde6b4c6db3d42a421ac72dc4a49d. The SKSE plugin retains its
+original filename, CommunityShaders.dll, for compatibility.
+
+Switching to this build
+
+With Skyrim closed, enable Ryes Fork in your MO2 profile. Disable
+Bottled Shaders and Vyrthland Microgeometry - Bottled Shaders. The previous
+overlay replaces Lighting.hlsl with a version built for older terrain code.
+Keep Vyrthland - Landscapes - AIO - PBR and its normal prerequisites enabled.
+Keep TerrainHelper.esp in its existing position. Use one shader suite at a
+time. Expect shader compilation on first load.
+
+The default menu key is End. Use the Ryes Fork wordmark to open menu
+commands. Save Settings keeps your edits across sessions.
+
+World > Materials > Microgeometry
+
+This version adds close-up relief to stone, earth, woodland and sand from
+Vyrthland Landscapes AIO PBR 2.0 at 2K. It matches 57 packed material maps
+in that release. Unmatched textures, snow and ice receive no added detail.
+The shader adjusts surface lighting, color and roughness. It does not add
+mesh vertices, change silhouettes or affect collision.
+
+Start on a dry, sunlit rock or dirt path. Look down from close range. Toggle
+Enable Microgeometry to compare the same view. The default strength is 1.00.
+Full detail extends to 0.60 m and fades to zero by 2.15 m. Grazing angles
+and small screen coverage reduce detail earlier. Fine Grain and Micro
+Parallax can be disabled independently. The four material sliders control
+relative strength. The debug view identifies stone in blue, earth in orange,
+woodland in green and sand in yellow. Debug colors reset on reload.
+
+Experimental > Weather Director
+
+Moving fronts affect rain coverage, wet surfaces and fog. Front speed is in
+Skyrim units per unpaused second. Temperature affects surface drying.
+Direct Skyrim weather is optional and off by default. Leaving it off keeps
+weather selection with Skyrim and your installed weather mods.
+
+Rollback
+
+To return to the standalone setup, disable Ryes Fork and re-enable Bottled
+Shaders and its matching Vyrthland Microgeometry overlay. Leave Vyrthland
+enabled. Keep personal presets separate when replacing a full mod folder.
+
+Source base
+https://github.com/InTheBottle/Bottled-Shaders/commit/37f048c6eefcde6b4c6db3d42a421ac72dc4a49d
+
+Licenses and credits are included under SKSE/Plugins/CommunityShaders/Licenses.

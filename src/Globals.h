@@ -40,6 +40,8 @@ class ViewAtmosphere;
 struct WaterEffects;
 struct PerformanceOverlay;
 struct WetnessEffects;
+struct RyesForkWeather;
+struct Microgeometry;
 struct WaterCustomization;
 struct EyeShading;
 struct WindFeature;
@@ -164,6 +166,8 @@ namespace globals
 		extern WaterEffects waterEffects;
 		extern PerformanceOverlay performanceOverlay;
 		extern WetnessEffects wetnessEffects;
+		extern RyesForkWeather ryesForkWeather;
+		extern Microgeometry microgeometry;
 		extern WindFeature wind;
 		extern ExtendedTranslucency extendedTranslucency;
 		extern ReverseZ reverseZ;

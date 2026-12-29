@@ -4,6 +4,7 @@
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
+#include "RyesFork/Weather.hlsli"
 #include "ParticleSim/Common.hlsli"
 
 #if defined(SKYLIGHTING)
@@ -110,8 +111,11 @@ void EvaluateWetness(float3 absolutePosition, float3 normal, float skyOcclusion,
 		return;
 
 	float minWetnessAngle = saturate(max(SharedData::wetnessEffectsSettings.MinRainWetness, normal.z));
-	float rainWetness = SharedData::wetnessEffectsSettings.Wetness * minWetnessAngle * SharedData::wetnessEffectsSettings.MaxRainWetness;
-	float puddleWetness = SharedData::wetnessEffectsSettings.PuddleWetness * minWetnessAngle;
+	float localRain, localFilm;
+	RyesForkWeather::SurfaceState(absolutePosition.xy, localRain, localFilm);
+	float retention = RyesForkWeather::RetentionBias(absolutePosition.z);
+	float rainWetness = RyesForkWeather::RetainedWetness(SharedData::wetnessEffectsSettings.Wetness * localFilm, retention) * minWetnessAngle * SharedData::wetnessEffectsSettings.MaxRainWetness;
+	float puddleWetness = RyesForkWeather::RetainedWetness(SharedData::wetnessEffectsSettings.PuddleWetness * localFilm, retention) * minWetnessAngle;
 	float occlusion = saturate(skyOcclusion * 2.0);
 	wetness = saturate(rainWetness * occlusion);
 
@@ -252,7 +256,7 @@ void PlanFootstep(ParticleSim::SpawnEvent footstep)
 	if (IsLooseSurface(surface))
 		counts[ParticleSim::TypeClod] += 4.0 * wetness * (1.0 - snowWeight);
 
-	float raining = (ParticleSim::FrameFlags & ParticleSim::FrameFlagWetness) ? saturate(SharedData::wetnessEffectsSettings.Raining) : 0.0;
+	float raining = (ParticleSim::FrameFlags & ParticleSim::FrameFlagWetness) ? RyesForkWeather::LocalRainAmount(footstep.Position.xy) : 0.0;
 	float splash = max(smoothstep(0.45, 0.85, puddle), smoothstep(0.35, 0.9, wetness) * lerp(0.2, 0.45, raining));
 	splash *= 1.0 - 0.75 * snowWeight;
 	counts[ParticleSim::TypeDroplet] += 16.0 * splash;

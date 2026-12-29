@@ -24,6 +24,7 @@
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
+#include "Features/RyesForkWeather.h"
 #include "Features/HiZOcclusion.h"
 #include "Features/InteriorSun.h"
 #include "Features/LightLimitFix.h"
@@ -495,6 +496,8 @@ namespace WeatherExtensions
 		{
 			WeatherTransition::BeforeUpdate(sky);
 			func(sky);
+			if (globals::features::ryesForkWeather.loaded)
+				globals::features::ryesForkWeather.UpdateWeather(sky);
 			WeatherTransition::AfterUpdate(sky);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;

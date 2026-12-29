@@ -353,7 +353,7 @@ void OverlayRenderer::RenderOverlay(
 	RenderShaderBlockingStatus();
 	DrawRenderDocChip();
 
-	// The Effects 11 editor and the Bottled Shaders menu are exclusive; the CS Editor hosts it.
+	// The Effects 11 editor and the main menu are exclusive; the CS Editor hosts it.
 	auto& effects11Editor = Effects11Editor::GetSingleton();
 	if (effects11Editor.IsOpen() && menu.IsOpen())
 		effects11Editor.Close(false);

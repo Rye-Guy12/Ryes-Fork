@@ -206,8 +206,16 @@ float FogOpticalDepth(float3 direction, float nearDistance, float farDistance)
 		scale = fog.volumetricFogExtinctionScale * (0.5 / 0.69314718056);
 		const float midpoint = 0.5 * (nearDistance + farDistance);
 		scale *= ExponentialHeightFog::EvaluateHeightFogNoiseModulation(direction * midpoint, FrameBuffer::CameraPosAdjust.xyz);
-		if (!weatherFog)
-			scale *= saturate((midpoint - start) / max(fog.volumetricFogNearFadeInDistance, 1.0));
+		const float fade = weatherFog ? 1.0 : saturate((midpoint - start) / max(fog.volumetricFogNearFadeInDistance, 1.0));
+		// Two-point quadrature of the same curtain field used by the froxel renderer.
+		// Avoid missing a narrow front when a reflection segment crosses its edge.
+		float weatherDensity = 0.0;
+		if (RyesForkWeather::FrontsEnabled() && RyesForkWeather::Outdoors() && SharedData::wetnessEffectsSettings.Raining > 0.0) {
+			const float offset = (farDistance - nearDistance) * 0.288675135;
+			weatherDensity = 0.5 * (RyesForkWeather::RainCurtainDensity(FrameBuffer::CameraPosAdjust.xyz + direction * (midpoint - offset)) +
+			                        RyesForkWeather::RainCurtainDensity(FrameBuffer::CameraPosAdjust.xyz + direction * (midpoint + offset)));
+		}
+		return max(0.0, integral * scale + weatherDensity * fog.volumetricFogExtinctionScale) * fade * (farDistance - nearDistance);
 	}
 	return max(0.0, integral * (farDistance - nearDistance) * scale);
 }

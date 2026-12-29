@@ -12,7 +12,7 @@
 using json = nlohmann::json;
 
 /**
- * @brief Manages hot-swappable theme system for Bottled Shaders menu
+ * @brief Manages hot-swappable menu themes
  *
  * THEME JSON SCHEMA:
  * ==================
@@ -271,8 +271,8 @@ public:
 		static constexpr float SIDE_PANEL_MIN_WIDTH_EM = 22.0f;
 		static constexpr float SIDE_PANEL_MARGIN = 12.0f;
 		static constexpr float NARROW_LAYOUT_WIDTH_EM = 44.0f;
-		static constexpr float FEATURE_LIST_WIDTH_WEIGHT = 2.3f;    // Feature list column: room for the longest name plus its badge and dots
-		static constexpr float FEATURE_PAGE_WIDTH_WEIGHT = 7.7f;    // ... and the feature page beside it
+		static constexpr float FEATURE_LIST_WIDTH_WEIGHT = 3.2f;
+		static constexpr float FEATURE_PAGE_WIDTH_WEIGHT = 6.8f;
 		static constexpr float FEATURE_LIST_SECTION_GAP = 8.0f;     // Extra room above each category header in the feature list (1080p baseline)
 		static constexpr float FEATURE_LIST_HINT_INDENT_EM = 0.7f;  // A search hit's setting hint, indented past its feature name, in font sizes
 		static constexpr float NAVIGATOR_POPUP_HEIGHT_RATIO = 0.75f;

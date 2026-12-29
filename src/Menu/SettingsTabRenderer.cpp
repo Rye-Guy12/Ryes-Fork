@@ -1089,7 +1089,7 @@ void SettingsTabRenderer::RenderLanguageSection()
 {
 	auto* i18n = I18n::GetSingleton();
 	RenderLanguageCombo(T("menu.settings.language", "Language"));
-	Util::HoverTip(T("menu.settings.language_tooltip", "Select the display language for the Bottled Shaders interface."));
+	Util::HoverTip(T("menu.settings.language_tooltip", "Select the display language for the Ryes Fork interface."));
 	if (const int coverage = i18n->GetCoveragePercent(); coverage < 100) {
 		ImGui::TextDisabled("%s", i18n->Format("menu.settings.language_coverage",
 										  { { "percent", std::to_string(coverage) } },

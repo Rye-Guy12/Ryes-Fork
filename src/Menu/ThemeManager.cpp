@@ -973,7 +973,7 @@ void ThemeManager::CreateDefaultThemeFiles()
 	auto defaultThemeFile = themesDir / "Default.json";
 	constexpr std::string_view defaultTheme = R"({
 	"DisplayName": "Default Theme",
-	"Description": "Default Bottled Shaders theme",
+	"Description": "Default Ryes Fork theme",
 	"Version": "1.0",
 	"Author": "Bottled Shaders",
 	"Theme": {

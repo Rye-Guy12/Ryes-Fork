@@ -1,5 +1,6 @@
 #ifndef __SHARED_DATA_DEPENDENCY_HLSL__
 #define __SHARED_DATA_DEPENDENCY_HLSL__
+#define RYES_FORK_NATIVE_WEATHER
 
 #ifdef REVERSE_Z
 #	define SCENE_DEPTH_FORMAT float
@@ -178,7 +179,9 @@ namespace SharedData
 		bool EnableWallRain;
 
 		float WallRainTrailLength;
-		float3 WallRainPad;
+		uint WeatherFlags;
+		float FrontTravel;
+		float SeaLevelTemperatureC;
 
 		float4 LoadedArea;  // xy: world centre of the loaded cells, z: half their side
 	};
@@ -898,6 +901,19 @@ namespace SharedData
 		float4 Moons;      // x: droplet size in micrometres, y: corona strength, z: pillar brightness, w: moon halo brightness
 	};
 
+	struct MicrogeometrySettings
+	{
+		uint Enabled;
+		float Strength;
+		float FullMetres;
+		float EndMetres;
+		float4 Gains;
+		uint FineGrain;
+		uint Parallax;
+		uint ShowMaterials;
+		uint Padding;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -937,6 +953,7 @@ namespace SharedData
 		RadianceCascadesSettings radianceCascadesSettings;
 		ProceduralSunSettings proceduralSunSettings;
 		AtmosphericOpticsSettings atmosphericOpticsSettings;
+		MicrogeometrySettings microgeometrySettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

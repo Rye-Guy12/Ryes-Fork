@@ -5,6 +5,9 @@
 #include "Common/FrameBuffer.hlsli"
 #include "Common/Game.hlsli"
 #include "Common/SharedData.hlsli"
+#if defined(PSHADER) && defined(ENVCUBE) && defined(RAIN)
+#	include "RyesFork/Weather.hlsli"
+#endif
 #if defined(PHYSICAL_SKY) && defined(RAIN)
 #	include "PhysicalSky/Lightning.hlsli"
 #endif
@@ -504,6 +507,14 @@ void ApplyLinearLightingOutput(inout PS_OUTPUT psout)
 PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 {
 	PS_OUTPUT psout;
+#	if defined(ENVCUBE) && defined(RAIN)
+	// Local precipitation is emitted around the camera. Both particle paths use the same front.
+	float coverage = RyesForkWeather::RainCoverage(SharedData::GetWorldEyePosition().xy);
+	input.Color.w *= coverage;
+#		if defined(REAL_RAIN)
+	input.RaindropData.z *= coverage;
+#		endif
+#	endif
 
 #	if defined(ENVCUBE)
 	float2 precipitationOcclusionUV = (input.PrecipitationOcclusionTexCoord.xy * 0.5 + 0.5) * TextureSize.x;

@@ -1,4 +1,5 @@
 #include "WetnessEffects.h"
+#include "RyesForkWeather.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "I18n/I18n.h"
 #include "Menu.h"
@@ -1054,6 +1055,13 @@ WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData() const
 		data.LoadedArea = { (tes->currentGridX - first + length * 0.5f) * kCell, (tes->currentGridY - first + length * 0.5f) * kCell, length * 0.5f * kCell, 0.0f };
 	}
 
+	const auto& weather = globals::features::ryesForkWeather;
+	if (weather.loaded) {
+		data.weatherFlags = (weather.settings.MovingFronts && !weather.IsDirectingHere() ? 1u : 0u) | (weather.settings.UseTemperature ? 2u : 0u);
+		data.frontTravel = weather.travel;
+		if (weather.settings.UseTemperature)
+			data.seaLevelTemperatureC = weather.SeaLevelTemperatureC(data.Raining);
+	}
 	lastPerFrame = data;
 	return data;
 }

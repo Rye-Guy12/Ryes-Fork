@@ -52,20 +52,18 @@ void SetupRenderer::RenderFirstTimeSetupDialog()
 
 	auto menu = Menu::GetSingleton();
 
-	// Bottle logo as a faint watermark behind the dialog copy
+	// A faint sunrise behind the setup dialog.
 	{
 		const ImVec2 windowPos = ImGui::GetWindowPos();
 		const ImVec2 windowSize = ImGui::GetWindowSize();
-		const float logoHeight = LOGO_WATERMARK_HEIGHT * uiScale;
-		const float logoWidth = logoHeight * Util::Icons::kBottleAspect;
+		const float radius = LOGO_WATERMARK_HEIGHT * uiScale * 0.65f;
 
 		ImVec4 watermarkColor = menu->GetSettings().Theme.Palette.Text;
 		watermarkColor.w = WATERMARK_ALPHA;
 
-		Util::Icons::DrawBottle(ImGui::GetWindowDrawList(),
-			ImVec2(windowPos.x + (windowSize.x - logoWidth) * 0.5f, windowPos.y + (windowSize.y - logoHeight) * 0.5f),
-			logoHeight,
-			ImGui::GetColorU32(watermarkColor));
+		Util::Icons::DrawRyesForkSun(drawList,
+			ImVec2(windowPos.x + windowSize.x * 0.5f, windowPos.y + windowSize.y * 0.5f + radius * 0.4f),
+			radius, ImGui::GetColorU32(watermarkColor));
 	}
 
 	// Center all content
@@ -79,7 +77,7 @@ void SetupRenderer::RenderFirstTimeSetupDialog()
 
 	// Version text - two lines, both centered (reduced spacing between lines)
 	const char* versionLine1 = T("menu.setup.new_install_line1", "This appears to be a new install, update, or");
-	const char* versionLine2 = T("menu.setup.new_install_line2", "reinstallation of Bottled Shaders.");
+	const char* versionLine2 = T("menu.setup.new_install_line2", "reinstallation of Ryes Fork.");
 
 	centerText(versionLine1);
 	ImGui::Text("%s", versionLine1);

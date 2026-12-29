@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Feature.h"
+#include "RyesForkTemplate.h"
 #include "Menu/Icons/helpers/IconFonts.h"
 
 /**
@@ -142,6 +143,10 @@ public:
 	 * @param feat The feature whose page should be rendered.
 	 */
 	static void RenderFeaturePage(Feature* feat);
+
+	/** @brief Show one Workbench section using the same feature editor and undo hooks as the full list. */
+	static void RenderTemplateSection(RyesForkTemplate::Section& section, std::string& pendingFeatureSelection,
+		float reservedBottomHeight, Hooks& hooks);
 
 	/**
 	 * @brief Returns the in-menu utility features, sorted by display name.

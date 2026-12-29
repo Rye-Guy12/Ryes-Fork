@@ -296,6 +296,52 @@ namespace
 	// different feature. The index is re-derived from this key each frame.
 	// ---------------------------------------------------------------------------
 	std::string g_selectedEntryKey;
+	std::string g_browseCategory;
+	bool g_categoryChanged = false;
+
+	void DrawCategoryPicker(std::string& search, std::map<std::string, bool>& expanded)
+	{
+		const char* all = T("menu.ryes_fork.all", "All features");
+		const std::string current = g_browseCategory.empty() ? all : Feature::TranslateCategory(g_browseCategory);
+		const float em = ImGui::GetFontSize();
+		const ImVec2 origin = ImGui::GetCursorScreenPos();
+		const float width = ImGui::GetContentRegionAvail().x;
+		const float height = em * 3.45f;
+		const auto accent = ImGui::GetColorU32(ImGuiCol_SliderGrabActive);
+		if (Util::Button("###RyesForkBrowse", ImVec2(width, height)))
+			ImGui::OpenPopup("##RyesForkCategories");
+		auto* draw = ImGui::GetWindowDrawList();
+		const ImVec2 center(origin.x + em * 1.55f, origin.y + height * 0.5f);
+		draw->AddCircle(center, em, accent, 36);
+		Util::Icons::DrawRyesForkSun(draw, ImVec2(center.x, center.y + em * 0.26f), em * 0.65f, accent);
+		draw->PushClipRect(ImVec2(origin.x + em * 3.0f, origin.y), ImVec2(origin.x + width - em * 1.25f, origin.y + height), true);
+		draw->AddText(ImVec2(origin.x + em * 3.0f, origin.y + em * 0.55f), accent, T("menu.ryes_fork.browse", "Browse categories"));
+		{
+			MenuFonts::FontRoleGuard font(Menu::FontRole::Heading);
+			draw->AddText(ImVec2(origin.x + em * 3.0f, origin.y + em * 1.65f), ImGui::GetColorU32(ImGuiCol_Text), current.c_str());
+		}
+		draw->PopClipRect();
+		ImGui::RenderArrow(draw, ImVec2(origin.x + width - em * 1.2f, origin.y + height * 0.5f - em * 0.3f), accent, ImGuiDir_Down, 0.7f);
+		if (ImGui::BeginPopup("##RyesForkCategories")) {
+			auto choose = [&](std::string_view key, const std::string& name) {
+				if (Util::Selectable(name.c_str(), key == g_browseCategory)) {
+					g_browseCategory = key;
+					if (!key.empty())
+						expanded[g_browseCategory] = true;
+					search.clear();
+					g_categoryChanged = true;
+				}
+			};
+			choose({}, all);
+			ImGui::Separator();
+			for (auto category : FeatureCategories::kOrdered) {
+				if (std::ranges::any_of(Feature::GetFeatureList(), [category](Feature* f) { return f->IsInMenu() && !f->IsHiddenUnreleased() && f->GetCategory() == category; }))
+					choose(category, Feature::TranslateCategory(category));
+			}
+			choose(FeatureCategories::kUtility, Feature::TranslateCategory(FeatureCategories::kUtility));
+			ImGui::EndPopup();
+		}
+	}
 
 	std::string FeatureEntryKey(const std::string& shortName)
 	{
@@ -784,6 +830,8 @@ void FeatureListRenderer::RenderFeatureList(
 	ImGui::BeginChild("Menus Table", ImVec2(0, -reservedBottomHeight), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
 	if (!pendingFeatureSelection.empty()) {
+		g_browseCategory.clear();
+		g_categoryChanged = false;
 		ExpandSectionOf(pendingFeatureSelection, categoryExpansionStates);
 		featureSearch.clear();
 	}
@@ -791,6 +839,13 @@ void FeatureListRenderer::RenderFeatureList(
 	auto menuList = BuildMenuList(featureSearch, categoryExpansionStates, pendingFeatureSelection, drawGeneralSettings, drawAdvancedSettings);
 
 	ResolveSelectionFromKey(menuList, selectedMenu);
+	if (std::exchange(g_categoryChanged, false)) {
+		const auto first = std::ranges::find_if(menuList, [](const MenuFuncInfo& item) { return std::holds_alternative<Feature*>(item); });
+		if (first != menuList.end()) {
+			selectedMenu = static_cast<size_t>(std::distance(menuList.begin(), first));
+			g_selectedEntryKey = EntryKey(*first);
+		}
+	}
 
 	HandlePendingFeatureSelection(pendingFeatureSelection, menuList, selectedMenu);
 
@@ -822,6 +877,118 @@ void FeatureListRenderer::RenderFeatureList(
 	g_activeHooks = nullptr;
 }
 
+void FeatureListRenderer::RenderTemplateSection(RyesForkTemplate::Section& section,
+	std::string& pendingFeatureSelection, float reservedBottomHeight, Hooks& hooks)
+{
+	using Section = RyesForkTemplate::Section;
+	static std::array<std::string, RyesForkTemplate::sectionCount> selections{
+		"LinearLighting", "PhysicalSky", "TerrainBlending", "PostProcessing", "HDRDisplay", "RyesForkWeather"
+	};
+	if (section == Section::Library)
+		return;
+	const auto title = [&]() {
+		switch (section) {
+		case Section::Lighting: return T("feature.category.lighting", "Lighting");
+		case Section::Sky: return T("menu.ryes_fork.sky", "Sky");
+		case Section::World: return T("menu.ryes_fork.world", "World");
+		case Section::PostProcessing: return T("menu.ryes_fork.post_processing", "Post Processing");
+		case Section::Tools: return T("menu.ryes_fork.tools", "Tools");
+		case Section::Experimental: return T("menu.ryes_fork.experimental", "Experimental");
+		default: return "";
+		}
+	}();
+	auto& selected = selections[static_cast<size_t>(section)];
+	std::vector<Feature*> features;
+	for (auto* feature : Feature::GetFeatureList()) {
+		if (!feature->IsInMenu() || feature->IsHiddenUnreleased())
+			continue;
+		const auto id = feature->GetShortName();
+		const auto category = feature->GetCategory();
+		if (id == "RyesForkWeather") {
+			if (section == Section::Experimental)
+				features.push_back(feature);
+			continue;
+		}
+		const auto destination = [&]() {
+			using namespace FeatureCategories;
+			if (category == kLighting || category == kShadows)
+				return Section::Lighting;
+			if (category == kSkyAndWeather)
+				return Section::Sky;
+			if (category == kPostProcessing)
+				return Section::PostProcessing;
+			if (category == kDisplay || category == kUtility || category == kOther)
+				return Section::Tools;
+			return Section::World;
+		}();
+		if (section == destination && (feature->loaded || feature->installed || id == "Effects11" || id == "PostProcessing"))
+			features.push_back(feature);
+	}
+	const bool groupCategories = section == Section::Lighting || section == Section::World || section == Section::Tools;
+	std::ranges::sort(features, [groupCategories](Feature* a, Feature* b) {
+		if (groupCategories && a->GetCategory() != b->GetCategory())
+			return a->GetCategory() < b->GetCategory();
+		return a->GetDisplayName() < b->GetDisplayName();
+	});
+	std::vector<RyesForkTemplate::FeatureRow> rows;
+	for (auto* f : features)
+		rows.push_back({ f->GetShortName(), f->GetDisplayName(),
+			groupCategories ? Feature::TranslateCategory(f->GetCategory()) : std::string{} });
+
+	auto findSelection = [&] { return std::ranges::find(rows, selected, &RyesForkTemplate::FeatureRow::id); };
+	auto current = findSelection();
+	if (current == rows.end() && !rows.empty()) {
+		current = rows.begin();
+		selected = current->id;
+	}
+	const int step = std::exchange(hooks.featureStep, 0);
+	if (step && current != rows.end()) {
+		const auto offset = (current - rows.begin()) + (step > 0 ? 1 : -1);
+		const auto index = std::clamp<std::ptrdiff_t>(offset, 0, static_cast<std::ptrdiff_t>(rows.size()) - 1);
+		selected = rows[static_cast<size_t>(index)].id;
+	}
+	const float scale = Util::GetUIScale();
+	const float width = ImGui::GetContentRegionAvail().x;
+	const bool narrow = width < 445.f * scale;
+	bool openLibrary = false;
+	g_activeHooks = &hooks;
+	ImGui::PushID(static_cast<int>(section));
+	if (ImGui::BeginChild("##TemplateBody", { 0, -reservedBottomHeight }, ImGuiChildFlags_None,
+			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, RyesForkTemplate::frame);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * scale, 14 * scale));
+		const float listWidth = std::max(195.f * scale, width * .26f);
+		const float listHeight = std::min(148.f * scale, ImGui::GetContentRegionAvail().y * .38f);
+		if (ImGui::BeginChild("##TemplateFeatures", narrow ? ImVec2(0, listHeight) : ImVec2(listWidth, 0),
+				ImGuiChildFlags_AlwaysUseWindowPadding)) {
+			const float footer = ImGui::GetFrameHeightWithSpacing();
+			if (ImGui::BeginChild("##FeatureIndexRows", { 0, -footer }))
+				RyesForkTemplate::Sidebar(rows, selected, T("menu.ryes_fork.feature_index", "FEATURE INDEX"), title, scale, step != 0);
+			ImGui::EndChild();
+			if (ImGui::Selectable(T("menu.ryes_fork.all", "All features")))
+				openLibrary = true;
+		}
+		ImGui::EndChild();
+		ImGui::PopStyleVar();
+		ImGui::PopStyleColor();
+		if (!narrow)
+			ImGui::SameLine();
+		current = findSelection();
+		if (current != rows.end()) {
+			ImGui::PushID(current->id.c_str());
+			ImGui::PushStyleColor(ImGuiCol_ChildBg, RyesForkTemplate::surface);
+			DrawMenuVisitor{ pendingFeatureSelection, hooks }(features[static_cast<size_t>(current - rows.begin())]);
+			ImGui::PopStyleColor();
+			ImGui::PopID();
+		}
+	}
+	ImGui::EndChild();
+	ImGui::PopID();
+	g_activeHooks = nullptr;
+	if (openLibrary)
+		section = Section::Library;
+}
+
 std::vector<FeatureListRenderer::MenuFuncInfo> FeatureListRenderer::BuildMenuList(
 	const std::string& featureSearch,
 	std::map<std::string, bool>& categoryExpansionStates,
@@ -837,6 +1004,8 @@ std::vector<FeatureListRenderer::MenuFuncInfo> FeatureListRenderer::BuildMenuLis
 	});
 
 	const bool searching = !featureSearch.empty();
+	if (!searching && !g_browseCategory.empty())
+		std::erase_if(sortedFeatureList, [](Feature* feat) { return feat->GetCategory() != g_browseCategory; });
 	if (searching) {
 		const auto& hits = GetSearchHits(featureSearch);
 		std::erase_if(sortedFeatureList, [&hits](Feature* feat) { return !hits.contains(feat); });
@@ -865,7 +1034,7 @@ std::vector<FeatureListRenderer::MenuFuncInfo> FeatureListRenderer::BuildMenuLis
 	// infrequently, but could be optimized if performance becomes an issue.
 
 	// While a filter is on, pinned features are listed once, among the rest
-	if (!searching && filter == 0) {
+	if (!searching && filter == 0 && g_browseCategory.empty()) {
 		std::vector<Feature*> pinnedFeatures;
 		for (const auto& shortName : globals::menu->GetPinnedFeatures()) {
 			const auto it = std::ranges::find_if(featureList, [&shortName](Feature* feat) { return feat->GetShortName() == shortName; });
@@ -918,10 +1087,12 @@ std::vector<FeatureListRenderer::MenuFuncInfo> FeatureListRenderer::BuildMenuLis
 	for (const auto& [category, features] : categorizedFeatures)
 		appendSection(category, Feature::TranslateCategory(category), features, true);
 
-	if (searching && filter == 0) {
+	if (filter == 0 && (searching || g_browseCategory == FeatureCategories::kUtility)) {
 		auto utilityMatches = GetUtilityFeatures();
-		const auto& hits = GetSearchHits(featureSearch);
-		std::erase_if(utilityMatches, [&hits](Feature* feat) { return !hits.contains(feat); });
+		if (searching) {
+			const auto& hits = GetSearchHits(featureSearch);
+			std::erase_if(utilityMatches, [&hits](Feature* feat) { return !hits.contains(feat); });
+		}
 		appendSection(std::string(FeatureCategories::kUtility), Feature::TranslateCategory(FeatureCategories::kUtility), utilityMatches, true);
 	}
 
@@ -1123,6 +1294,7 @@ bool FeatureListRenderer::RenderNavigation(
 	}
 	ImGui::Spacing();
 
+	DrawCategoryPicker(featureSearch, categoryExpansionStates);
 	const float sortButtonSize = Util::IconButtonSize();
 	const float searchWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - sortButtonSize - style.ItemInnerSpacing.x);
 	if (Util::DrawFeatureSearchBar(featureSearch, searchWidth, focusSearch) && !featureSearch.empty()) {
@@ -1383,6 +1555,7 @@ void FeatureListRenderer::ListMenuVisitor::operator()(const std::string& label)
 void FeatureListRenderer::ListMenuVisitor::operator()(const CategoryHeader& header)
 {
 	AddSectionGap();
+	ImGui::Separator();
 	MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Heading);
 	bool isExpanded = header.expanded;
 	const ImVec2 rowMin = ImGui::GetCursorScreenPos();

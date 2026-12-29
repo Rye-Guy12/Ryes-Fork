@@ -53,7 +53,7 @@ private:
 	static void RenderList(float width);
 	/** @brief The selected pack's artwork, metadata and actions. */
 	static void RenderDetail();
-	/** @brief The menu themes, each with its CS logo in the theme's accent, while the UI chip is on. */
+	/** @brief The menu themes, each with the sunrise in the theme's accent, while the UI chip is on. */
 	static void RenderThemeList(float width);
 	/** @brief The selected theme's logo, description, Apply Theme and Open Theme Folder. */
 	static void RenderThemeDetail();

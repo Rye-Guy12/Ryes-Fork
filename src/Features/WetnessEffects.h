@@ -86,7 +86,9 @@ public:
 		float Wetness;
 		float PuddleWetness;
 		Settings settings;
-		uint pad0[3];
+		uint weatherFlags;
+		float frontTravel;
+		float seaLevelTemperatureC;
 		float4 LoadedArea;  // xy: world centre of the loaded cells, z: half their side
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrame);
@@ -94,6 +96,10 @@ public:
 	bool rainFlowAtBoot = false;
 	static_assert(sizeof(Settings) == 148);
 	static_assert(offsetof(PerFrame, settings) == 80);
+	static_assert(offsetof(PerFrame, weatherFlags) == 228);
+	static_assert(offsetof(PerFrame, frontTravel) == 232);
+	static_assert(offsetof(PerFrame, seaLevelTemperatureC) == 236);
+	static_assert(offsetof(PerFrame, LoadedArea) == 240);
 	static_assert(sizeof(PerFrame) == 256);
 
 	struct DebugSettings

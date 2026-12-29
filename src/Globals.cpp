@@ -71,6 +71,8 @@
 #include "Features/WaterCustomization.h"
 #include "Features/WaterEffects.h"
 #include "Features/WetnessEffects.h"
+#include "Features/RyesForkWeather.h"
+#include "Features/Microgeometry.h"
 #include "Features/WindFeature.h"
 #include "HiZPyramid.h"
 #include "Menu.h"
@@ -130,6 +132,8 @@ namespace globals
 		WaterEffects waterEffects{};
 		PerformanceOverlay performanceOverlay{};
 		WetnessEffects wetnessEffects{};
+		RyesForkWeather ryesForkWeather{};
+		Microgeometry microgeometry{};
 		WindFeature wind{};
 		ExtendedTranslucency extendedTranslucency{};
 		ReverseZ reverseZ{};

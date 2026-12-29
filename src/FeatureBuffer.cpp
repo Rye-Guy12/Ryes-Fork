@@ -38,6 +38,7 @@
 #include "Features/WaterEffects.h"
 #include "Features/EyeShading.h"
 #include "Features/WetnessEffects.h"
+#include "Features/Microgeometry.h"
 #include "State.h"
 #include "TruePBR.h"
 
@@ -120,5 +121,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::waterEffects.GetCommonBufferData(),
 		globals::features::radianceCascades.GetCommonBufferData(),
 		globals::features::proceduralSun.GetCommonBufferData(),
-		globals::features::atmosphericOptics.GetCommonBufferData());
+		globals::features::atmosphericOptics.GetCommonBufferData(),
+		globals::features::microgeometry.GetCommonBufferData(a_inWorld && !flatMap));
 }

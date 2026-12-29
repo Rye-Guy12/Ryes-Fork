@@ -275,7 +275,7 @@ namespace
 	bool g_showThemes = false;
 	std::string g_selectedTheme;
 
-	/** @brief The tint of a theme's CS logo: its optional top-level LogoColor ([r, g, b], 0-1), else its accent (header colour). */
+	/** @brief Use the theme's LogoColor if present, otherwise use its header colour. */
 	ImVec4 ThemeAccent(const ThemeManager::ThemeInfo& info)
 	{
 		const auto logoColor = info.themeData.find("LogoColor");
@@ -292,13 +292,13 @@ namespace
 		return accent;
 	}
 
-	/** @brief The bottle logo in the theme's accent, in a square: the theme's icon, marking it as one CS ships. */
+	/** @brief Draw the sunrise in the theme's accent colour. */
 	void DrawThemeLogo(const ThemeManager::ThemeInfo& info, float size)
 	{
 		ImGui::Dummy(ImVec2(size, size));
 		const ImVec2 min = ImGui::GetItemRectMin();
-		const float width = size * Util::Icons::kBottleAspect;
-		Util::Icons::DrawBottle(ImGui::GetWindowDrawList(), ImVec2(min.x + (size - width) * 0.5f, min.y), size, ImGui::GetColorU32(ThemeAccent(info)));
+		Util::Icons::DrawRyesForkSun(ImGui::GetWindowDrawList(), ImVec2(min.x + size * 0.5f, min.y + size * 0.68f),
+			size * 0.46f, ImGui::GetColorU32(ThemeAccent(info)));
 	}
 
 	/** @brief Circular translucent arrow button centered on center; returns true when clicked. */

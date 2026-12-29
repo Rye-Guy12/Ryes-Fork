@@ -1558,6 +1558,13 @@ VTBakeOutput TerrainVTBakePS(PS_INPUT input)
 #		include "NightEye/NightEye.hlsli"
 #	endif
 
+// Vyrthland Microgeometry. No change to vertex, transparency or character passes.
+#	if defined(MICROGEOMETRY) && !defined(EM_VT_BAKE) && defined(DEFERRED) && defined(TRUE_PBR) && !defined(LOD) && !defined(LODLANDSCAPE) && !defined(MODELSPACENORMALS) && !defined(SKINNED) && !defined(SKIN) && !defined(EYE) && !defined(HAIR) && !defined(TREE_ANIM) && !defined(FUR_SHELLS) && !defined(DO_ALPHA_TEST) && !defined(DEPTH_WRITE_DECALS) && !defined(SPARKLE)
+#		define VMG_LIGHTING_PASS
+#		include "Microgeometry/Vyrthland.hlsli"
+#		include "Microgeometry/Field.hlsli"
+#	endif
+
 #	if defined(FUR_SHELLS) && !defined(FUR_SHELLS_DEPTH)
 [earlydepthstencil]
 #	endif
@@ -2364,6 +2371,50 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	if defined(WORLD_MAP)
 	normal.xyz = GetWorldMapNormal(input, normal.xyz, sampledBaseColor.xyz);
 #	endif  // WORLD_MAP
+
+#	if defined(VMG_LIGHTING_PASS)
+	// Derivatives are computed before any per-pixel detail gates.
+	float3 vmDx = ddx(input.WorldPosition.xyz);
+	float3 vmDy = ddy(input.WorldPosition.xyz);
+	float2 vmFade = Microgeometry::Visibility(length(input.WorldPosition.xyz), vmDx, vmDy);
+#		if defined(EM_TERRAIN_VT_LAND)
+	// Leave unloaded pages neutral and follow the coverage of a partially resident page.
+	vmFade *= vt.hit ? saturate(vt.albedo.a) : 0.0;
+#		endif
+	bool vmEligible = SharedData::microgeometrySettings.Enabled != 0 && !inReflection && !isFoliage && !isThinSurface;
+#		if !defined(LANDSCAPE)
+	vmEligible = vmEligible && (Permutation::VertexShaderDescriptor & Permutation::LightingFlags::Skinned) == 0 &&
+				 (PBRFlags & (PBR::Flags::TwoLayer | PBR::Flags::InterlayerParallax | PBR::Flags::Fuzz | PBR::Flags::HasEmissive)) == 0;
+#		endif
+	[branch] if (vmEligible && vmFade.x > 0.0)
+	{
+		float4 vmMix = 0;
+#		if defined(LANDSCAPE)
+		// Include both neighboring seam layers. VT bakes the height blend and leaves
+		// vertex weights here. The direct path uses its post-height blend weights.
+		Microgeometry::Layer(vmMix, TexRMAOSSampler,      input.LandBlendWeights1.x, LandscapeLayers::PbrTileUsesFullPBR(0));
+		Microgeometry::Layer(vmMix, TexLandRMAOS2Sampler, input.LandBlendWeights1.y, LandscapeLayers::PbrTileUsesFullPBR(1));
+		Microgeometry::Layer(vmMix, TexLandRMAOS3Sampler, input.LandBlendWeights1.z, LandscapeLayers::PbrTileUsesFullPBR(2));
+		Microgeometry::Layer(vmMix, TexLandRMAOS4Sampler, input.LandBlendWeights1.w, LandscapeLayers::PbrTileUsesFullPBR(3));
+		Microgeometry::Layer(vmMix, TexLandRMAOS5Sampler, input.LandBlendWeights2.x, LandscapeLayers::PbrTileUsesFullPBR(4));
+		Microgeometry::Layer(vmMix, TexLandRMAOS6Sampler, input.LandBlendWeights2.y, LandscapeLayers::PbrTileUsesFullPBR(5));
+		[branch] if (landscapeSeams)
+		{
+			Microgeometry::Layer(vmMix, LandscapeSeams::Rmaos0, LandscapeSeams::ExtraWeights.x, LandscapeSeams::HasFlag(LandscapeSeams::FlagPbr, 0));
+			Microgeometry::Layer(vmMix, LandscapeSeams::Rmaos1, LandscapeSeams::ExtraWeights.y, LandscapeSeams::HasFlag(LandscapeSeams::FlagPbr, 1));
+		}
+#		else
+		vmMix = Microgeometry::Identify(TexRMAOSSampler);
+#		endif
+		[branch] if (dot(vmMix,1.0) > 0.0)
+		{
+			float3 vmDisplaced = input.WorldPosition.xyz + Microgeometry::BaseOffset(
+				uv-uvOriginal, uvOriginal_ddx, uvOriginal_ddy, vmDx, vmDy, parallaxSurfaceHeight.y);
+			Microgeometry::Apply(vmMix, vmFade, vmDisplaced, FrameBuffer::CameraPosAdjust.xyz,
+								 tbnTr, viewDirection, normal.xyz, baseColor.rgb, rawRMAOS.x, rawRMAOS.z);
+		}
+	}
+#	endif
 
 #	if defined(EMAT_ENVMAP)
 	complexMaterial = complexMaterial && complexMaterialColor.y > (4.0 / 255.0);
