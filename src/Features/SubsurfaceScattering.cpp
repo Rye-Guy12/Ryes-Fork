@@ -4,6 +4,7 @@
 #include "Deferred.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "Utils/MathUtils.h"
 
 #define I18N_KEY_PREFIX "feature.sss."
 
@@ -20,108 +21,132 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	HumanProfile,
 	BurleySamples,
 	MeanFreePathBase,
-	MeanFreePathHuman)
+	MeanFreePathHuman,
+	EnableFoliageProfile,
+	FoliageProfile,
+	MeanFreePathFoliage,
+	EnableTranslucentProfile,
+	TranslucentProfile,
+	MeanFreePathTranslucent)
 
 void SubsurfaceScattering::DrawSettings()
 {
-	if (ImGui::TreeNodeEx(T(TKEY("settings"), "Settings"), ImGuiTreeNodeFlags_DefaultOpen)) {
-		ImGui::Checkbox(T(TKEY("enable_character_lighting"), "Enable Character Lighting"), (bool*)&settings.EnableCharacterLighting);
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T(TKEY("enable_character_lighting_tooltip"), "Vanilla feature."));
-		}
-		if (settings.EnableCharacterLighting) {
-			ImGui::SliderFloat(T(TKEY("strength"), "Strength"), &settings.CharacterLightingStrength, 0, 5, "%.2f");
-		}
-
-		ImGui::RadioButton(T(TKEY("separable_sss"), "Separable SSS"), &settings.SSMode, 0);
-		ImGui::SameLine();
-		ImGui::RadioButton(T(TKEY("burley"), "Burley"), &settings.SSMode, 1);
-
-		if (settings.SSMode == 0) {
-			ImGui::Spacing();
-			ImGui::Text("%s", T(TKEY("albedo_handling"), "Albedo Handling"));
-			ImGui::RadioButton(T(TKEY("pre_scatter"), "Pre-scatter"), &settings.ScatterMode, kPreScatter);
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", T(TKEY("pre_scatter_tooltip"), "Blur the lit color directly. Fastest, but blurs albedo texture detail along with lighting."));
-			}
-			ImGui::SameLine();
-			ImGui::RadioButton(T(TKEY("post_scatter"), "Post-scatter"), &settings.ScatterMode, kPostScatter);
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", T(TKEY("post_scatter_tooltip"), "Divide out albedo, blur the irradiance, multiply albedo back. Preserves texture detail."));
-			}
-			ImGui::SameLine();
-			ImGui::RadioButton(T(TKEY("pre_and_post_scatter"), "Pre and Post"), &settings.ScatterMode, kPreAndPostScatter);
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", T(TKEY("pre_and_post_scatter_tooltip"), "Split albedo across the blur using sqrt(albedo) on each side. A physically motivated middle ground."));
-			}
-		}
-
-		if (settings.SSMode == 0) {
-			if (ImGui::TreeNodeEx(T(TKEY("base_profile"), "Base Profile"), ImGuiTreeNodeFlags_DefaultOpen)) {
-				ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &settings.BaseProfile.BlurRadius, 0, 3, "%.2f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("blur_radius_tooltip"), "Blur radius."));
-				}
-
-				ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &settings.BaseProfile.Thickness, 0, 3, "%.2f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("thickness_tooltip"), "Blur radius relative to depth."));
-				}
-
-				updateKernels = updateKernels || ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&settings.BaseProfile.Strength);
-				updateKernels = updateKernels || ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&settings.BaseProfile.Falloff);
-
-				ImGui::TreePop();
-			}
-
-			if (ImGui::TreeNodeEx(T(TKEY("human_profile"), "Human Profile"), ImGuiTreeNodeFlags_DefaultOpen)) {
-				ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &settings.HumanProfile.BlurRadius, 0, 3, "%.2f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("blur_radius_tooltip"), "Blur radius."));
-				}
-
-				ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &settings.HumanProfile.Thickness, 0, 3, "%.2f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("thickness_tooltip"), "Blur radius relative to depth."));
-				}
-
-				updateKernels = updateKernels || ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&settings.HumanProfile.Strength);
-				updateKernels = updateKernels || ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&settings.HumanProfile.Falloff);
-
-				ImGui::TreePop();
-			}
-		} else if (settings.SSMode == 1) {
-			ImGui::SliderInt(T(TKEY("burley_samples"), "Burley Samples"), (int*)&settings.BurleySamples, 1, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
-			if (ImGui::TreeNodeEx(T(TKEY("base_profile"), "Base Profile"), ImGuiTreeNodeFlags_DefaultOpen)) {
-				ImGui::ColorEdit3(T(TKEY("mean_free_path_color"), "Mean Free Path Color"), (float*)&settings.MeanFreePathBase);
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("mean_free_path_color_tooltip"), "Controls how far light goes into the subsurface in the red, green, and blue channel. It is scaled by the Mean Free Path Distance."));
-				}
-				ImGui::SliderFloat(T(TKEY("mean_free_path_distance"), "Mean Free Path Distance"), &settings.MeanFreePathBase.w, 0.01f, 10.0f, "%.2f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("mean_free_path_distance_tooltip"), "Controls the distance that Mean Free Path Color goes into subsurface."));
-				}
-				ImGui::TreePop();
-			}
-
-			if (ImGui::TreeNodeEx(T(TKEY("human_profile"), "Human Profile"), ImGuiTreeNodeFlags_DefaultOpen)) {
-				ImGui::ColorEdit3(T(TKEY("mean_free_path_color"), "Mean Free Path Color"), (float*)&settings.MeanFreePathHuman);
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("mean_free_path_color_tooltip"), "Controls how far light goes into the subsurface in the red, green, and blue channel. It is scaled by the Mean Free Path Distance."));
-				}
-				ImGui::SliderFloat(T(TKEY("mean_free_path_distance"), "Mean Free Path Distance"), &settings.MeanFreePathHuman.w, 0.01f, 10.0f, "%.2f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("mean_free_path_distance_tooltip"), "Controls the distance that Mean Free Path Color goes into subsurface."));
-				}
-				ImGui::TreePop();
-			}
-		}
-
-		ImGui::Spacing();
-		ImGui::Spacing();
-
-		ImGui::TreePop();
+	ImGui::Checkbox(T(TKEY("enable_character_lighting"), "Enable Character Lighting"), (bool*)&settings.EnableCharacterLighting);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_character_lighting_tooltip"), "Vanilla feature."));
 	}
+	if (settings.EnableCharacterLighting) {
+		ImGui::SliderFloat(T(TKEY("strength"), "Strength"), &settings.CharacterLightingStrength, 0, 5, "%.2f");
+	}
+
+	ImGui::RadioButton(T(TKEY("separable_sss"), "Separable SSS"), &settings.SSMode, 0);
+	ImGui::SameLine();
+	ImGui::RadioButton(T(TKEY("burley"), "Burley"), &settings.SSMode, 1);
+
+	if (settings.SSMode == 0) {
+		ImGui::Spacing();
+		ImGui::Text("%s", T(TKEY("albedo_handling"), "Albedo Handling"));
+		ImGui::RadioButton(T(TKEY("pre_scatter"), "Pre-scatter"), &settings.ScatterMode, kPreScatter);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("pre_scatter_tooltip"), "Blur the lit color directly. Fastest, but blurs albedo texture detail along with lighting."));
+		}
+		ImGui::SameLine();
+		ImGui::RadioButton(T(TKEY("post_scatter"), "Post-scatter"), &settings.ScatterMode, kPostScatter);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("post_scatter_tooltip"), "Divide out albedo, blur the irradiance, multiply albedo back. Preserves texture detail."));
+		}
+		ImGui::SameLine();
+		ImGui::RadioButton(T(TKEY("pre_and_post_scatter"), "Pre and Post"), &settings.ScatterMode, kPreAndPostScatter);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("pre_and_post_scatter_tooltip"), "Split albedo across the blur using sqrt(albedo) on each side. A physically motivated middle ground."));
+		}
+	}
+
+	if (settings.SSMode == 0) {
+		ImGui::SeparatorText(T(TKEY("base_profile"), "Base Profile"));
+		ImGui::PushID("BaseProfile");
+		ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &settings.BaseProfile.BlurRadius, 0, 3, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("blur_radius_tooltip"), "Blur radius."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &settings.BaseProfile.Thickness, 0, 3, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("thickness_tooltip"), "Blur radius relative to depth."));
+		}
+
+		updateKernels |= ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&settings.BaseProfile.Strength);
+		updateKernels |= ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&settings.BaseProfile.Falloff);
+		ImGui::PopID();
+
+		ImGui::SeparatorText(T(TKEY("human_profile"), "Human Profile"));
+		ImGui::PushID("HumanProfile");
+		ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &settings.HumanProfile.BlurRadius, 0, 3, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("blur_radius_tooltip"), "Blur radius."));
+		}
+
+		ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &settings.HumanProfile.Thickness, 0, 3, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("thickness_tooltip"), "Blur radius relative to depth."));
+		}
+
+		updateKernels |= ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&settings.HumanProfile.Strength);
+		updateKernels |= ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&settings.HumanProfile.Falloff);
+		ImGui::PopID();
+	} else if (settings.SSMode == 1) {
+		ImGui::SliderInt(T(TKEY("burley_samples"), "Burley Samples"), (int*)&settings.BurleySamples, 1, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SeparatorText(T(TKEY("base_profile"), "Base Profile"));
+		ImGui::PushID("BaseProfile");
+		ImGui::ColorEdit3(T(TKEY("mean_free_path_color"), "Mean Free Path Color"), (float*)&settings.MeanFreePathBase);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("mean_free_path_color_tooltip"), "Controls how far light goes into the subsurface in the red, green, and blue channel. It is scaled by the Mean Free Path Distance."));
+		}
+		ImGui::SliderFloat(T(TKEY("mean_free_path_distance"), "Mean Free Path Distance"), &settings.MeanFreePathBase.w, 0.01f, 10.0f, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("mean_free_path_distance_tooltip"), "Controls the distance that Mean Free Path Color goes into subsurface."));
+		}
+		ImGui::PopID();
+
+		ImGui::SeparatorText(T(TKEY("human_profile"), "Human Profile"));
+		ImGui::PushID("HumanProfile");
+		ImGui::ColorEdit3(T(TKEY("mean_free_path_color"), "Mean Free Path Color"), (float*)&settings.MeanFreePathHuman);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("mean_free_path_color_tooltip"), "Controls how far light goes into the subsurface in the red, green, and blue channel. It is scaled by the Mean Free Path Distance."));
+		}
+		ImGui::SliderFloat(T(TKEY("mean_free_path_distance"), "Mean Free Path Distance"), &settings.MeanFreePathHuman.w, 0.01f, 10.0f, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("mean_free_path_distance_tooltip"), "Controls the distance that Mean Free Path Color goes into subsurface."));
+		}
+		ImGui::PopID();
+	}
+
+	ImGui::Spacing();
+	ImGui::Checkbox(T(TKEY("enable_foliage_profile"), "Foliage Profile"), (bool*)&settings.EnableFoliageProfile);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_foliage_profile_tooltip"), "Softens PBR foliage that has subsurface data. Costly on dense leaves."));
+	}
+	ImGui::Checkbox(T(TKEY("enable_translucent_profile"), "Translucent Profile"), (bool*)&settings.EnableTranslucentProfile);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_translucent_profile_tooltip"), "Diffuses light inside thick PBR subsurface materials such as wax, marble or ice."));
+	}
+
+	auto drawExtraProfile = [&](const char* a_label, bool a_enabled, DiffusionProfile& a_profile, float4& a_meanFreePath) {
+		if (!a_enabled || !ImGui::TreeNodeEx(a_label))
+			return;
+		if (settings.SSMode == 0) {
+			ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &a_profile.BlurRadius, 0, 3, "%.2f");
+			ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &a_profile.Thickness, 0, 3, "%.2f");
+			updateKernels |= ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&a_profile.Strength);
+			updateKernels |= ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&a_profile.Falloff);
+		} else {
+			ImGui::ColorEdit3(T(TKEY("mean_free_path_color"), "Mean Free Path Color"), (float*)&a_meanFreePath);
+			ImGui::SliderFloat(T(TKEY("mean_free_path_distance"), "Mean Free Path Distance"), &a_meanFreePath.w, 0.01f, 10.0f, "%.2f");
+		}
+		ImGui::TreePop();
+	};
+	drawExtraProfile(T(TKEY("foliage_profile"), "Foliage Profile Settings"), settings.EnableFoliageProfile, settings.FoliageProfile, settings.MeanFreePathFoliage);
+	drawExtraProfile(T(TKEY("translucent_profile"), "Translucent Profile Settings"), settings.EnableTranslucentProfile, settings.TranslucentProfile, settings.MeanFreePathTranslucent);
 }
 
 float3 SubsurfaceScattering::Gaussian(DiffusionProfile& a_profile, float variance, float r)
@@ -227,6 +252,12 @@ void SubsurfaceScattering::DrawSSS()
 
 	validMaterials = false;
 
+	auto* prepassShader = GetComputeShaderPrepass();
+	auto* firstBlurShader = settings.SSMode == 0 ? GetComputeShaderHorizontalBlur() : GetComputeShaderBurley();
+	auto* secondBlurShader = settings.SSMode == 0 ? GetComputeShaderVerticalBlur() : firstBlurShader;
+	if (!prepassShader || !firstBlurShader || !secondBlurShader)
+		return;
+
 	auto dispatchCount = Util::GetScreenDispatchCount();
 
 	{
@@ -234,17 +265,22 @@ void SubsurfaceScattering::DrawSSS()
 
 		blurCBData.SSSS_FOVY = atan(1.0f / cameraData.projMat.m[0][0]) * 2.0f * (180.0f / 3.14159265359f);
 
-		blurCBData.BaseProfile = { settings.BaseProfile.BlurRadius, settings.BaseProfile.Thickness, 0, 0 };
-		blurCBData.HumanProfile = { settings.HumanProfile.BlurRadius, settings.HumanProfile.Thickness, 0, 0 };
+		auto profileData = [](const DiffusionProfile& a_profile, bool a_enabled) {
+			return float4{ a_profile.BlurRadius, a_profile.Thickness, a_enabled ? 1.0f : 0.0f, 0.0f };
+		};
+		blurCBData.Profiles[kProfileBase] = profileData(settings.BaseProfile, true);
+		blurCBData.Profiles[kProfileHuman] = profileData(settings.HumanProfile, true);
+		blurCBData.Profiles[kProfileFoliage] = profileData(settings.FoliageProfile, settings.EnableFoliageProfile);
+		blurCBData.Profiles[kProfileTranslucent] = profileData(settings.TranslucentProfile, settings.EnableTranslucentProfile);
 
 		blurCBData.BurleySamples = settings.BurleySamples;
 		// Burley always does full albedo removal/reapply; scatter mode only applies to Separable SSS.
-		blurCBData.ScatterMode = (settings.SSMode == 0)
-		                             ? (uint)std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter)
-		                             : (uint)kPostScatter;
+		blurCBData.ScatterMode = (settings.SSMode == 0) ? (uint)std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter) : (uint)kPostScatter;
 
-		blurCBData.MeanFreePathBase = settings.MeanFreePathBase;
-		blurCBData.MeanFreePathHuman = settings.MeanFreePathHuman;
+		blurCBData.MeanFreePath[kProfileBase] = settings.MeanFreePathBase;
+		blurCBData.MeanFreePath[kProfileHuman] = settings.MeanFreePathHuman;
+		blurCBData.MeanFreePath[kProfileFoliage] = settings.MeanFreePathFoliage;
+		blurCBData.MeanFreePath[kProfileTranslucent] = settings.MeanFreePathTranslucent;
 
 		blurCB->Update(blurCBData);
 	}
@@ -257,18 +293,19 @@ void SubsurfaceScattering::DrawSSS()
 		context->CSSetConstantBuffers(1, 1, buffer);
 		context->CSSetSamplers(0, 1, &globals::deferred->pointSampler);
 
-		auto main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		// Consume the same active forward color target the deferred composite writes.
+		auto main = renderer->GetRuntimeData().renderTargets[globals::deferred->forwardRenderTargets[0]];
 
 		auto mask = renderer->GetRuntimeData().renderTargets[MASKS];
 		auto albedo = renderer->GetRuntimeData().renderTargets[ALBEDO];
 		auto normal = renderer->GetRuntimeData().renderTargets[NORMALROUGHNESS];
 
 		ID3D11ShaderResourceView* views[5];
-		views[0] = main.SRV;
+		views[0] = REX::W32::AsReal(main.SRV);
 		views[1] = Util::GetCurrentSceneDepthSRV(true);
-		views[2] = mask.SRV;
-		views[3] = albedo.SRV;
-		views[4] = normal.SRV;
+		views[2] = REX::W32::AsReal(mask.SRV);
+		views[3] = REX::W32::AsReal(albedo.SRV);
+		views[4] = REX::W32::AsReal(normal.SRV);
 
 		context->CSSetShaderResources(0, ARRAYSIZE(views), views);
 
@@ -279,8 +316,7 @@ void SubsurfaceScattering::DrawSSS()
 			ID3D11UnorderedAccessView* uav = diffuseNoAlbedoTex->uav.get();
 			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 
-			auto shader = GetComputeShaderPrepass();
-			context->CSSetShader(shader, nullptr, 0);
+			context->CSSetShader(prepassShader, nullptr, 0);
 
 			context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
 
@@ -292,7 +328,10 @@ void SubsurfaceScattering::DrawSSS()
 		views[0] = diffuseNoAlbedoTex->srv.get();
 		context->CSSetShaderResources(0, 1, views);
 
-		if (settings.SSMode == 0) {
+		if (settings.SSMode == 0)
+			EnsureBlurHorizontalTemp();
+
+		if (settings.SSMode == 0 && blurHorizontalTemp) {
 			// Horizontal pass: diffuseNoAlbedoTex -> blurHorizontalTemp
 			{
 				TracyD3D11Zone(globals::state->tracyCtx, "Subsurface Scattering - Horizontal");
@@ -300,8 +339,7 @@ void SubsurfaceScattering::DrawSSS()
 				ID3D11UnorderedAccessView* uav = blurHorizontalTemp->uav.get();
 				context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 
-				auto shader = GetComputeShaderHorizontalBlur();
-				context->CSSetShader(shader, nullptr, 0);
+				context->CSSetShader(firstBlurShader, nullptr, 0);
 
 				globals::profiler->BeginPass("SubsurfaceScattering::HorizontalBlur");
 				context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
@@ -318,11 +356,10 @@ void SubsurfaceScattering::DrawSSS()
 				views[0] = blurHorizontalTemp->srv.get();
 				context->CSSetShaderResources(0, 1, views);
 
-				ID3D11UnorderedAccessView* uavs[1] = { main.UAV };
+				ID3D11UnorderedAccessView* uavs[1] = { REX::W32::AsReal(main.UAV) };
 				context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 
-				auto shader = GetComputeShaderVerticalBlur();
-				context->CSSetShader(shader, nullptr, 0);
+				context->CSSetShader(secondBlurShader, nullptr, 0);
 
 				globals::profiler->BeginPass("SubsurfaceScattering::VerticalBlur");
 				context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
@@ -333,11 +370,10 @@ void SubsurfaceScattering::DrawSSS()
 			{
 				TracyD3D11Zone(globals::state->tracyCtx, "Subsurface Scattering - Burley");
 
-				ID3D11UnorderedAccessView* uavs[1] = { main.UAV };
+				ID3D11UnorderedAccessView* uavs[1] = { REX::W32::AsReal(main.UAV) };
 				context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 
-				auto shader = GetComputeShaderBurley();
-				context->CSSetShader(shader, nullptr, 0);
+				context->CSSetShader(firstBlurShader, nullptr, 0);
 
 				globals::profiler->BeginPass("SubsurfaceScattering::Burley");
 				context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
@@ -364,8 +400,16 @@ void SubsurfaceScattering::DrawSSS()
 
 void SubsurfaceScattering::SetupResources()
 {
+	// Runs again whenever the engine remakes its render targets, as after minimising the window.
+	delete blurCB;
+	blurCB = nullptr;
+	for (auto** texture : { &diffuseNoAlbedoTex, &blurHorizontalTemp }) {
+		delete *texture;
+		*texture = nullptr;
+	}
+
 	{
-		blurCB = new ConstantBuffer(ConstantBufferDesc<BlurCB>());
+		blurCB = new ConstantBuffer(ConstantBufferDesc<BlurCB>(), "SSS::BlurCB");
 	}
 
 	auto renderer = globals::game::renderer;
@@ -374,24 +418,38 @@ void SubsurfaceScattering::SetupResources()
 		auto main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 
 		D3D11_TEXTURE2D_DESC texDesc{};
-		main.texture->GetDesc(&texDesc);
+		REX::W32::AsReal(main.texture)->GetDesc(&texDesc);
 
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		main.SRV->GetDesc(&srvDesc);
+		REX::W32::AsReal(main.SRV)->GetDesc(&srvDesc);
 
 		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-		main.UAV->GetDesc(&uavDesc);
+		REX::W32::AsReal(main.UAV)->GetDesc(&uavDesc);
 
-		blurHorizontalTemp = new Texture2D(texDesc);
-		blurHorizontalTemp->CreateSRV(srvDesc);
-		blurHorizontalTemp->CreateUAV(uavDesc);
-
-		diffuseNoAlbedoTex = new Texture2D(texDesc);
+		diffuseNoAlbedoTex = new Texture2D(texDesc, "SSS::DiffuseNoAlbedo");
 		diffuseNoAlbedoTex->CreateSRV(srvDesc);
 		diffuseNoAlbedoTex->CreateUAV(uavDesc);
 	}
+
+	if (settings.SSMode == 0)
+		EnsureBlurHorizontalTemp();
+}
+
+void SubsurfaceScattering::EnsureBlurHorizontalTemp()
+{
+	if (blurHorizontalTemp || !diffuseNoAlbedoTex)
+		return;
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	diffuseNoAlbedoTex->srv->GetDesc(&srvDesc);
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+	diffuseNoAlbedoTex->uav->GetDesc(&uavDesc);
+
+	blurHorizontalTemp = new Texture2D(diffuseNoAlbedoTex->desc, "SSS::BlurHorizontalTemp");
+	blurHorizontalTemp->CreateSRV(srvDesc);
+	blurHorizontalTemp->CreateUAV(uavDesc);
 }
 
 void SubsurfaceScattering::Reset()
@@ -408,20 +466,37 @@ void SubsurfaceScattering::Reset()
 
 	if (updateKernels) {
 		updateKernels = false;
-		CalculateKernel(settings.BaseProfile, blurCBData.BaseKernel);
-		CalculateKernel(settings.HumanProfile, blurCBData.HumanKernel);
+		CalculateKernel(settings.BaseProfile, blurCBData.Kernels[kProfileBase]);
+		CalculateKernel(settings.HumanProfile, blurCBData.Kernels[kProfileHuman]);
+		CalculateKernel(settings.FoliageProfile, blurCBData.Kernels[kProfileFoliage]);
+		CalculateKernel(settings.TranslucentProfile, blurCBData.Kernels[kProfileTranslucent]);
 	}
+}
+
+void SubsurfaceScattering::OnSubsurfaceMaterial(bool a_foliage)
+{
+	if (a_foliage ? settings.EnableFoliageProfile : settings.EnableTranslucentProfile)
+		validMaterials = true;
 }
 
 void SubsurfaceScattering::RestoreDefaultSettings()
 {
 	settings = {};
+	updateKernels = true;
 }
 
 void SubsurfaceScattering::LoadSettings(json& o_json)
 {
 	settings = o_json;
+	settings.SSMode = std::clamp(settings.SSMode, 0, 1);
 	settings.ScatterMode = std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter);
+	settings.BurleySamples = std::clamp(settings.BurleySamples, 1u, 64u);
+	const Settings defaults{};
+	settings.MeanFreePathBase.w = Util::ClampFinite(settings.MeanFreePathBase.w, defaults.MeanFreePathBase.w, 0.01f, 10.0f);
+	settings.MeanFreePathHuman.w = Util::ClampFinite(settings.MeanFreePathHuman.w, defaults.MeanFreePathHuman.w, 0.01f, 10.0f);
+	settings.MeanFreePathFoliage.w = Util::ClampFinite(settings.MeanFreePathFoliage.w, defaults.MeanFreePathFoliage.w, 0.01f, 10.0f);
+	settings.MeanFreePathTranslucent.w = Util::ClampFinite(settings.MeanFreePathTranslucent.w, defaults.MeanFreePathTranslucent.w, 0.01f, 10.0f);
+	updateKernels = true;
 }
 
 void SubsurfaceScattering::SaveSettings(json& o_json)
@@ -434,6 +509,10 @@ void SubsurfaceScattering::ClearShaderCache()
 	if (prepassSS) {
 		prepassSS->Release();
 		prepassSS = nullptr;
+	}
+	if (prepassBurleySS) {
+		prepassBurleySS->Release();
+		prepassBurleySS = nullptr;
 	}
 	if (horizontalSSBlur) {
 		horizontalSSBlur->Release();
@@ -451,6 +530,11 @@ void SubsurfaceScattering::ClearShaderCache()
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderPrepass()
 {
+	if (settings.SSMode == 1) {
+		if (!prepassBurleySS)
+			prepassBurleySS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\DiffuseExtractionCS.hlsl", { { "BURLEY", "" } }, "cs_5_0");
+		return prepassBurleySS;
+	}
 	if (!prepassSS) {
 		logger::debug("Compiling prepassSS");
 		prepassSS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\DiffuseExtractionCS.hlsl", {}, "cs_5_0");
@@ -487,7 +571,11 @@ ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderBurley()
 
 void SubsurfaceScattering::DataLoaded()
 {
-	isBeastRaceKeyword = RE::TESForm::LookupByEditorID("IsBeastRace")->As<RE::BGSKeyword>();
+	auto form = RE::TESForm::LookupByEditorID("IsBeastRace");
+	isBeastRaceKeyword = form ? form->As<RE::BGSKeyword>() : nullptr;
+	if (!isBeastRaceKeyword) {
+		logger::warn("IsBeastRace keyword is unavailable; using the default SSS skin classification");
+	}
 }
 
 void SubsurfaceScattering::PostPostLoad()
@@ -505,10 +593,11 @@ void SubsurfaceScattering::BSLightingShader_SetupSkin(RE::BSRenderPass* a_pass)
 			bool isBeastRace = true;
 
 			auto geometry = a_pass->geometry;
-			if (auto userData = geometry->GetUserData())
-				if (auto actor = userData->As<RE::Actor>())
-					if (auto race = actor->GetRace())
-						isBeastRace = race->HasKeyword(isBeastRaceKeyword);
+			if (isBeastRaceKeyword)
+				if (auto userData = geometry->GetUserData())
+					if (auto actor = userData->As<RE::Actor>())
+						if (auto race = actor->GetRace())
+							isBeastRace = race->HasKeyword(isBeastRaceKeyword);
 
 			validMaterials = true;
 

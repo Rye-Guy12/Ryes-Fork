@@ -14,7 +14,7 @@ public:
 	/** @brief Returns the short identifier name. */
 	virtual inline std::string GetShortName() override { return "TerrainShadows"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "TERRAIN_SHADOWS"; }
-	virtual std::string_view GetCategory() const override { return FeatureCategories::kLandscapeAndTextures; }
+	virtual std::string_view GetCategory() const override { return FeatureCategories::kShadows; }
 	/** @brief Returns a description and list of key features for the UI summary. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
@@ -31,22 +31,16 @@ public:
 	struct Settings
 	{
 		bool EnableTerrainShadow = true;
+		bool HalfResShadowMap = true;  ///< Shadow map at half the height map's resolution.
+		/** Leave loaded terrain out of the farthest sun shadow cascade and let the heightmap shadow it instead. */
+		bool ReplaceFarCascadeTerrain = false;
 	} settings;
 
 	bool needPrecompute = false;
+	bool shadowMapHalfRes = false;
 	uint shadowUpdateIdx = 0;
 	std::uint32_t handledTimeJumpRefreshGeneration = 0;
-
-	struct HeightMapMetadata
-	{
-		std::wstring dir;
-		std::string filename;
-		std::string worldspace;
-		float3 pos0, pos1;  // left-top-z=0 vs right-bottom-z=1
-		float2 zRange;
-	};
-	std::unordered_map<std::string, HeightMapMetadata> heightmaps;
-	HeightMapMetadata* cachedHeightmap;
+	std::uint32_t handledHeightMapGeneration = 0;
 
 	struct ShadowUpdateCB
 	{
@@ -67,6 +61,8 @@ public:
 		float3 Scale;
 		float2 ZRange;
 		float2 Offset;
+		float ZBlur;  // world-space half-width of the shadow transition
+		float3 pad0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrame);
 
@@ -75,27 +71,23 @@ public:
 
 	winrt::com_ptr<ID3D11ComputeShader> shadowUpdateProgram = nullptr;
 
-	std::unique_ptr<Texture2D> texHeightMap = nullptr;
 	std::unique_ptr<Texture2D> texShadowHeight = nullptr;
 
 	/** @brief Checks whether a valid heightmap is loaded for the current worldspace. */
 	bool IsHeightMapReady();
+	/** @brief Checks whether shadows are enabled and the shadow height texture is computed for the current heightmap. */
+	bool IsShadowMapReady();
 
-	/** @brief Scans for heightmap DDS files and creates constant buffers and compute shaders. */
+	/** @brief Discovers heightmaps and creates constant buffers and compute shaders. */
 	virtual void SetupResources() override;
-
-	/**
-	 * @brief Parses a heightmap DDS filename to extract worldspace metadata.
-	 * @param p The filesystem path to the DDS file.
-	 * @param xlodgen_style Whether the filename follows xLODGen naming conventions.
-	 */
-	void ParseHeightmapPath(std::filesystem::path p, bool xlodgen_style);
 
 	/** @brief Compiles the shadow update compute shader from HLSL source. */
 	void CompileComputeShaders();
 
 	/** @brief Draws the ImGui settings panel for Terrain Shadows configuration. */
 	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
 
 	/** @brief Loads heightmaps, precomputes shadow textures, and updates shadows in the early prepass. */
 	virtual void EarlyPrepass() override;
@@ -105,8 +97,6 @@ public:
 	virtual void DataLoaded() override;
 	/** @brief Requests celestial synchronization after loading an existing save. */
 	virtual void GameLoaded() override;
-	/** @brief Loads the heightmap DDS for the current worldspace if not already cached. */
-	void LoadHeightmap();
 	/** @brief Creates the shadow height texture after a new heightmap is loaded. */
 	void Precompute();
 	/**

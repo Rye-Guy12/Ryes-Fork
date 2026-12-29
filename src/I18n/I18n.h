@@ -1,6 +1,7 @@
 #pragma once
 
-#include <deque>
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -8,10 +9,11 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /**
- * Internationalization (i18n) engine for Community Shaders.
+ * Internationalization (i18n) engine for Bottled Shaders.
  *
  * Loads flat-JSON translation files from the Translations/ directory.
  * Supports runtime language switching, named placeholder formatting ({name}),
@@ -21,7 +23,7 @@
  *
  * Use the two-argument T() form everywhere in source code:
  *
- *     ImGui::Text("%s", T("menu.home.welcome", "Welcome to Community Shaders"));
+ *     ImGui::Text("%s", T("menu.home.welcome", "Welcome to Bottled Shaders"));
  *
  * The second argument is the English default. It serves as:
  *   1. The fallback text when no translation file is loaded
@@ -92,6 +94,8 @@ public:
 	/** @return Current locale code, e.g. "en", "zh_CN" */
 	std::string GetCurrentLocale() const;
 
+	std::vector<std::pair<std::string, std::string>> CollectStrings(std::string_view keyPrefix) const;
+
 	/**
 	 * Switch to a different locale at runtime.
 	 * @param locale  Locale code matching a JSON filename (without extension)
@@ -103,6 +107,18 @@ public:
 	 *         Display names come from each file's _meta.language field.
 	 */
 	std::vector<std::pair<std::string, std::string>> GetAvailableLocales() const;
+
+	/**
+	 * Monotonic counter bumped whenever the active strings change (SetLocale, Reload).
+	 * Caches built from translated text should key on this rather than the locale code.
+	 */
+	std::uint64_t GetGeneration() const { return generation_.load(std::memory_order_relaxed); }
+
+	/**
+	 * @return Percentage (0-100) of English keys that have a non-empty translation in the
+	 *         current locale. 100 for English.
+	 */
+	int GetCoveragePercent() const;
 
 	/** Reload translation files from disk (useful during development). */
 	void Reload();
@@ -142,6 +158,7 @@ private:
 	mutable std::shared_mutex mutex_;
 
 	std::string currentLocale_ = "en";
+	std::atomic<std::uint64_t> generation_{ 1 };
 
 	// Current locale strings (may be empty for "en" — we just use fallback_)
 	std::unordered_map<std::string, std::string> strings_;
@@ -152,12 +169,9 @@ private:
 	// (locale_code, display_name) — discovered from Translations/*.json
 	std::vector<std::pair<std::string, std::string>> availableLocales_;
 
-	// Cache of inline defaults and missing keys — ensures pointer stability.
-	// Uses deque for string storage (deque never invalidates pointers on push_back)
-	// and unordered_map for O(1) lookup by key.
-	// Mutable because it's populated lazily from const Get().
-	mutable std::deque<std::string> defaultStorage_;
-	mutable std::unordered_map<std::string, const char*> defaultCache_;
+	// A missing key can be requested with or without a default. Intern the
+	// actual fallback text so either call keeps a stable pointer across rehashes.
+	mutable std::unordered_set<std::string> defaultCache_;
 };
 
 // ─── Convenience free function ───────────────────────────────────────────────
@@ -166,7 +180,7 @@ private:
  * Get a translated string. Two usage patterns:
  *
  *   // Preferred: inline default — developer only touches this one file
- *   T("menu.home.welcome", "Welcome to Community Shaders")
+ *   T("menu.home.welcome", "Welcome to Bottled Shaders")
  *
  *   // Key-only: falls back to en.json, then the key itself
  *   T("menu.home.welcome")

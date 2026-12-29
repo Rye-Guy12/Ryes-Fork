@@ -4,8 +4,11 @@
 #include "PresetManager.h"
 #include "SettingManager.h"
 #include <Windows.h>
+#include <charconv>
 #include <filesystem>
 #include <sstream>
+#include <stdexcept>
+#include <string_view>
 
 WeatherManager& WeatherManager::GetSingleton()
 {
@@ -44,6 +47,7 @@ void WeatherManager::LoadWeatherList()
 	}
 
 	// Parse section names (null-separated strings)
+	std::vector<char> weatherIDs(bufferSize);
 	const char* ptr = buffer.data();
 	while (*ptr != '\0') {
 		std::string sectionName = ptr;
@@ -60,40 +64,49 @@ void WeatherManager::LoadWeatherList()
 		if (strlen(fileName) == 0) {
 			continue;  // Skip empty weather entries
 		}
+		try {
+			[[maybe_unused]] const std::filesystem::path decoded{ fileName };
+		} catch (const std::system_error&) {
+			logger::warn("[WeatherManager] {} names a file that the system language can't read; skipping it", sectionName);
+			continue;
+		}
 
 		// Get weather IDs
-		char weatherIDsStr[1024] = {};
-		GetPrivateProfileStringA(sectionName.c_str(), "WeatherIDs", "", weatherIDsStr, 1024, weatherListPathStr.c_str());
-		if (strlen(weatherIDsStr) == 0) {
-			continue;  // Skip entries without weather IDs
+		const DWORD length = GetPrivateProfileStringA(sectionName.c_str(), "WeatherIDs", "", weatherIDs.data(), bufferSize, weatherListPathStr.c_str());
+		if (length == 0)
+			continue;
+		if (length == bufferSize - 1) {
+			logger::warn("[WeatherManager] WeatherIDs too long in {}", sectionName);
+			continue;
 		}
 
 		WeatherEntry entry;
 		entry.fileName = fileName;
-		ParseWeatherIDs(weatherIDsStr, entry.weatherIDs);
-
-		// Load the weather file through SettingManager once for all associated IDs
-		std::filesystem::path weatherFilePath = PresetManager::GetSingleton().GetENBSeriesPath() / entry.fileName;
-		if (std::filesystem::exists(weatherFilePath)) {
-			SettingManager::GetSingleton().LoadWeatherSettings(entry.weatherIDs, weatherFilePath.string());
-		} else {
-			logger::warn("[WeatherManager] Weather file not found: {}", weatherFilePath.string());
-		}
+		ParseWeatherIDs(weatherIDs.data(), entry.weatherIDs);
 
 		weatherEntries[sectionName] = std::move(entry);
 		for (uint32_t weatherID : weatherEntries[sectionName].weatherIDs) {
 			weatherIDMap[weatherID] = sectionName;
 		}
 	}
+
+	// Keep the last section for each ID in the lists used by settings, effects and saves.
+	for (auto& [sectionName, entry] : weatherEntries) {
+		std::erase_if(entry.weatherIDs, [&](uint32_t id) { return weatherIDMap.at(id) != sectionName; });
+		if (entry.weatherIDs.empty())
+			continue;
+
+		std::filesystem::path weatherFilePath = PresetManager::GetSingleton().GetENBSeriesPath() / entry.fileName;
+		if (std::filesystem::exists(weatherFilePath)) {
+			SettingManager::GetSingleton().LoadWeatherSettings(entry.weatherIDs, weatherFilePath.string());
+		} else {
+			logger::warn("[WeatherManager] Weather file not found: {}", weatherFilePath.string());
+		}
+	}
 }
 
 WeatherManager::WeatherEntry* WeatherManager::FindWeatherEntry(uint32_t weatherID)
 {
-	auto& effectManager = EffectManager::GetSingleton();
-	if (!SettingManager::GetSingleton().GetValueInternal<bool>(effectManager.ids.enableMultipleWeathers)) {
-		return nullptr;
-	}
-
 	auto it = weatherIDMap.find(weatherID);
 	if (it != weatherIDMap.end()) {
 		auto entryIt = weatherEntries.find(it->second);
@@ -102,6 +115,16 @@ WeatherManager::WeatherEntry* WeatherManager::FindWeatherEntry(uint32_t weatherI
 		}
 	}
 	return nullptr;
+}
+
+std::vector<uint32_t> WeatherManager::GetWeatherIDsSharingFile(const WeatherEntry& entry) const
+{
+	std::vector<uint32_t> weatherIDs;
+	for (const auto& [sectionName, other] : weatherEntries) {
+		if (_stricmp(other.fileName.c_str(), entry.fileName.c_str()) == 0)
+			weatherIDs.insert(weatherIDs.end(), other.weatherIDs.begin(), other.weatherIDs.end());
+	}
+	return weatherIDs;
 }
 
 void WeatherManager::ParseWeatherIDs(const std::string& weatherIDsStr, std::vector<uint32_t>& weatherIDs)
@@ -131,11 +154,22 @@ void WeatherManager::ParseWeatherIDs(const std::string& weatherIDsStr, std::vect
 
 uint32_t WeatherManager::ParseHexID(const std::string& hexStr)
 {
-	if (hexStr.empty()) {
+	constexpr auto whitespace = " \t\r\n\f\v";
+	const auto first = hexStr.find_first_not_of(whitespace);
+	if (first == std::string::npos)
 		return 0;
-	}
 
-	return static_cast<uint32_t>(std::stoul(hexStr, nullptr, 16));
+	std::string_view token(hexStr.data() + first, hexStr.find_last_not_of(whitespace) - first + 1);
+	if (token.starts_with("0x") || token.starts_with("0X"))
+		token.remove_prefix(2);
+
+	uint32_t id = 0;
+	const auto end = token.data() + token.size();
+	const auto result = std::from_chars(token.data(), end, id, 16);
+	if (result.ec != std::errc() || result.ptr != end)
+		throw std::invalid_argument("Invalid hexadecimal form ID");
+
+	return id & LocalFormIDMask;
 }
 
 void WeatherManager::LoadLocationWeather()
@@ -166,7 +200,7 @@ void WeatherManager::LoadLocationWeather()
 
 		uint32_t worldSpaceID = 0;
 		try {
-			worldSpaceID = ParseHexID(sectionName);
+			worldSpaceID = ParseHexID(sectionName) & LocalFormIDMask;
 		} catch (...) {
 			continue;
 		}
@@ -196,7 +230,7 @@ void WeatherManager::LoadLocationWeather()
 			std::string weatherStr = entry.substr(eqPos + 1);
 
 			try {
-				uint32_t locationID = ParseHexID(locationStr);
+				uint32_t locationID = ParseHexID(locationStr) & LocalFormIDMask;
 				uint32_t fakeWeatherID = ParseHexID(weatherStr);
 				if (locationID != 0 && fakeWeatherID != 0) {
 					locationWeatherMap[worldSpaceID][locationID] = fakeWeatherID;
@@ -242,11 +276,11 @@ uint32_t WeatherManager::GetEffectiveWeatherID(uint32_t actualWeatherID)
 
 	try {
 		if (auto worldSpace = parentCell->GetRuntimeData().worldSpace) {
-			worldSpaceID = worldSpace->GetFormID() & 0x00FFFFFF;
+			worldSpaceID = worldSpace->GetFormID() & LocalFormIDMask;
 		}
 
 		if (auto location = parentCell->GetLocation()) {
-			locationID = location->GetFormID() & 0x00FFFFFF;
+			locationID = location->GetFormID() & LocalFormIDMask;
 		}
 	} catch (...) {
 		return actualWeatherID;
@@ -267,6 +301,26 @@ uint32_t WeatherManager::GetEffectiveWeatherID(uint32_t actualWeatherID)
 	}
 
 	return actualWeatherID;
+}
+
+uint32_t WeatherManager::GetWeatherIndex(uint32_t weatherID) const
+{
+	auto& effectManager = EffectManager::GetSingleton();
+	if (!SettingManager::GetSingleton().GetValue<bool>(effectManager.ids.enableMultipleWeathers)) {
+		return 0;
+	}
+
+	auto it = weatherIDMap.find(weatherID);
+	if (it == weatherIDMap.end()) {
+		return 0;
+	}
+
+	const std::string& sectionName = it->second;
+	constexpr size_t prefixLength = sizeof("WEATHER") - 1;
+	uint32_t index = 0;
+	const char* sectionEnd = sectionName.data() + sectionName.size();
+	const auto result = std::from_chars(sectionName.data() + prefixLength, sectionEnd, index);
+	return result.ec == std::errc() && result.ptr == sectionEnd ? index : 0;
 }
 
 std::unordered_map<std::string, std::string> WeatherManager::GetWeatherFiles() const

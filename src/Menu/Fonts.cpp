@@ -1,8 +1,10 @@
 #include "Fonts.h"
+#include "FontAtlasState.h"
 
 #include "../Globals.h"
 #include "../I18n/I18n.h"
 #include "../Utils/FileSystem.h"
+#include "../Utils/UI.h"
 #include "ThemeManager.h"
 
 #include <algorithm>
@@ -16,8 +18,17 @@
 #include <unordered_map>
 #include <unordered_set>
 
+static_assert(MenuFonts::kFontRoleCount == static_cast<size_t>(Menu::FontRole::Count),
+	"MenuFonts::kFontRoleCount must match Menu::FontRole::Count");
+
 namespace MenuFonts
 {
+	AtlasState& GetAtlasState()
+	{
+		static AtlasState state;
+		return state;
+	}
+
 	namespace
 	{
 		constexpr size_t RoleIndex(Menu::FontRole role)
@@ -36,8 +47,7 @@ namespace MenuFonts
 			if (path.empty()) {
 				return {};
 			}
-			std::filesystem::path asPath(path);
-			auto normalized = asPath.generic_string();
+			auto normalized = Util::PathHelpers::ToGenericUtf8(Util::PathHelpers::FromUtf8(path));
 			while (!normalized.empty() && (normalized.front() == '/' || normalized.front() == '\\')) {
 				normalized.erase(normalized.begin());
 			}
@@ -49,19 +59,19 @@ namespace MenuFonts
 			if (role.File.empty()) {
 				return;
 			}
-			std::filesystem::path relative(role.File);
+			const auto relative = Util::PathHelpers::FromUtf8(role.File);
 			if (role.Family.empty()) {
 				auto parent = relative.parent_path();
 				if (!parent.empty()) {
-					role.Family = parent.begin()->string();
+					role.Family = Util::PathHelpers::ToUtf8(*parent.begin());
 				} else {
-					auto stem = relative.stem().string();
+					auto stem = Util::PathHelpers::ToUtf8(relative.stem());
 					auto split = stem.find_first_of("-_ ");
 					role.Family = split != std::string::npos ? stem.substr(0, split) : stem;
 				}
 			}
 			if (role.Style.empty()) {
-				auto stem = relative.stem().string();
+				auto stem = Util::PathHelpers::ToUtf8(relative.stem());
 				auto split = stem.find_first_of("-_ ");
 				if (split != std::string::npos && split + 1 < stem.size()) {
 					role.Style = stem.substr(split + 1);
@@ -153,45 +163,21 @@ namespace MenuFonts
 		}
 	}
 
-	TabBarPaddingGuard::TabBarPaddingGuard(FontRole tabFontRole)
-	{
-		// Get the font that will be used for tabs
-		ImFont* tabFont = globals::menu->GetFont(tabFontRole);
-		ImFont* bodyFont = globals::menu->GetFont(FontRole::Body);
-
-		if (tabFont && bodyFont) {
-			float fontScale = tabFont->LegacySize / bodyFont->LegacySize;
-
-			// Only scale if the tab font is noticeably larger
-			if (fontScale > 1.05f) {
-				ImGuiStyle& style = ImGui::GetStyle();
-				originalPadding_ = style.FramePadding;
-
-				// Scale padding proportionally to font size
-				style.FramePadding.x *= fontScale;
-				style.FramePadding.y *= fontScale;
-
-				scaled_ = true;
-			}
-		}
-	}
-
-	TabBarPaddingGuard::~TabBarPaddingGuard()
-	{
-		if (scaled_) {
-			ImGuiStyle& style = ImGui::GetStyle();
-			style.FramePadding = originalPadding_;
-		}
-	}
-
 	bool BeginTabItemWithFont(const char* label, FontRole role, ImGuiTabItemFlags flags)
 	{
-		// Push the font for this role
-		FontRoleGuard guard(role);
+		if (Util::IsInsidePillTabBar())
+			return Util::BeginPillTabItem(label, nullptr, flags);
 
-		// Simply begin the tab item - padding adjustments should be handled
-		// by the tab bar wrapper, not individual tab items
+		FontRoleGuard guard(role);
 		return ImGui::BeginTabItem(label, nullptr, flags);
+	}
+
+	void EndTabItem()
+	{
+		if (Util::IsInsidePillTabBar())
+			Util::EndPillTabItem();
+		else
+			ImGui::EndTabItem();
 	}
 
 	namespace
@@ -199,7 +185,8 @@ namespace MenuFonts
 		std::unordered_map<std::string, ImFont*> g_previewFontsByFile;
 
 		const ImWchar g_previewGlyphRanges[] = {
-			0x0020, 0x00FF,  // Basic Latin + Latin-1 Supplement
+			0x0020,
+			0x00FF,  // Basic Latin + Latin-1 Supplement
 			0,
 		};
 
@@ -237,7 +224,7 @@ namespace MenuFonts
 					continue;
 				}
 
-				const auto fontPath = fontsRoot / style.file;
+				const auto fontPath = fontsRoot / Util::PathHelpers::FromUtf8(style.file);
 				if (!Util::IsPathWithinDirectory(fontsRoot, fontPath)) {
 					continue;
 				}
@@ -250,7 +237,7 @@ namespace MenuFonts
 				}
 
 				ImFont* font = io.Fonts->AddFontFromFileTTF(
-					fontPath.string().c_str(), clampedSize, &cfg, g_previewGlyphRanges);
+					Util::PathHelpers::ToUtf8(fontPath).c_str(), clampedSize, &cfg, g_previewGlyphRanges);
 				if (font) {
 					g_previewFontsByFile.emplace(style.file, font);
 					consecutiveFailures = 0;
@@ -259,7 +246,7 @@ namespace MenuFonts
 				}
 			}
 		}
-	done_loading:;
+done_loading:;
 	}
 
 	ImFont* GetPreviewFont(const std::string& file)
@@ -292,24 +279,44 @@ namespace MenuFonts
 
 namespace Util
 {
+	namespace
+	{
+		/// Windows compares paths case-insensitively, and components can be non-ASCII.
+		bool PathComponentsEqual(const std::filesystem::path& lhs, const std::filesystem::path& rhs)
+		{
+			const auto& left = lhs.native();
+			const auto& right = rhs.native();
+			return left.size() == right.size() &&
+			       CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+		}
+	}
+
 	// Security: Validate that a path stays within an allowed directory
 	bool IsPathWithinDirectory(const std::filesystem::path& basePath, const std::filesystem::path& testPath)
 	{
-		try {
-			// Canonicalize both paths to resolve all symlinks and .. sequences
-			auto canonicalBase = std::filesystem::canonical(basePath);
-			auto canonicalTest = std::filesystem::weakly_canonical(testPath);
-
-			// Check if test path is a subpath of base path
-			auto [baseIt, testIt] = std::mismatch(
-				canonicalBase.begin(), canonicalBase.end(),
-				canonicalTest.begin(), canonicalTest.end());
-
-			return baseIt == canonicalBase.end();
-		} catch (const std::filesystem::filesystem_error&) {
-			// If canonicalization fails, reject the path
+		if (basePath.empty() || testPath.empty())
 			return false;
+
+		std::error_code ec;
+		// Lexical only: resolving symlinks rejects legitimate files behind MO2/Vortex virtual trees
+		// and directory junctions, while lexically_normal still collapses the ".." this guards against.
+		const auto base = std::filesystem::absolute(basePath, ec).lexically_normal();
+		if (ec)
+			return false;
+		const auto test = std::filesystem::absolute(testPath, ec).lexically_normal();
+		if (ec)
+			return false;
+
+		auto baseIt = base.begin();
+		auto testIt = test.begin();
+		for (; baseIt != base.end(); ++baseIt, ++testIt) {
+			// lexically_normal leaves a trailing empty component on a directory path.
+			if (baseIt->empty())
+				break;
+			if (testIt == test.end() || !PathComponentsEqual(*baseIt, *testIt))
+				return false;
 		}
+		return true;
 	}
 
 	namespace
@@ -345,17 +352,11 @@ namespace Util
 		std::string NormalizeRelativeFontPath(const std::filesystem::path& root, const std::filesystem::path& absolute)
 		{
 			auto relative = absolute.lexically_relative(root);
-			auto normalized = relative.generic_string();
+			auto normalized = Util::PathHelpers::ToGenericUtf8(relative);
 			while (!normalized.empty() && (normalized.front() == '/' || normalized.front() == '\\')) {
 				normalized.erase(normalized.begin());
 			}
 			return normalized;
-		}
-
-		std::string ToLowerCopy(std::string value)
-		{
-			std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			return value;
 		}
 
 		// Font width variants that should be part of the style, not the family name
@@ -366,27 +367,19 @@ namespace Util
 				"extended", "expanded", "wide",
 				"ultracompressed", "ultracondensed", "ultraexpanded"
 			};
-			std::string lower = ToLowerCopy(token);
+			std::string lower = Util::ToLower(token);
 			return std::find(widthVariants.begin(), widthVariants.end(), lower) != widthVariants.end();
 		}
 
-		std::string ExtractFamilyName(const std::filesystem::path& relativePath)
+		/// Splits a font file stem on '-', '_' and ' ', dropping empty tokens.
+		std::vector<std::string> SplitFontTokens(const std::string& stem)
 		{
-			if (relativePath.has_parent_path()) {
-				auto it = relativePath.begin();
-				if (it != relativePath.end()) {
-					return it->string();
-				}
-			}
-			auto stem = relativePath.stem().string();
-
-			// Split by delimiters and take tokens before width variants
 			std::vector<std::string> tokens;
 			std::string token;
 			for (char c : stem) {
 				if (c == '-' || c == '_' || c == ' ') {
 					if (!token.empty()) {
-						tokens.push_back(token);
+						tokens.push_back(std::move(token));
 						token.clear();
 					}
 				} else {
@@ -394,8 +387,23 @@ namespace Util
 				}
 			}
 			if (!token.empty()) {
-				tokens.push_back(token);
+				tokens.push_back(std::move(token));
 			}
+			return tokens;
+		}
+
+		std::string ExtractFamilyName(const std::filesystem::path& relativePath)
+		{
+			if (relativePath.has_parent_path()) {
+				auto it = relativePath.begin();
+				if (it != relativePath.end()) {
+					return Util::PathHelpers::ToUtf8(*it);
+				}
+			}
+			auto stem = Util::PathHelpers::ToUtf8(relativePath.stem());
+
+			// Split by delimiters and take tokens before width variants
+			const auto tokens = SplitFontTokens(stem);
 
 			// Find first width variant and take everything before it
 			std::string family;
@@ -420,9 +428,9 @@ namespace Util
 
 		std::string ExtractStyleName(const std::filesystem::path& relativePath, const std::string& family)
 		{
-			std::string stem = relativePath.stem().string();
-			std::string lowerStem = ToLowerCopy(stem);
-			std::string lowerFamily = ToLowerCopy(family);
+			std::string stem = Util::PathHelpers::ToUtf8(relativePath.stem());
+			std::string lowerStem = Util::ToLower(stem);
+			std::string lowerFamily = Util::ToLower(family);
 
 			// Remove family prefix if present
 			if (!lowerFamily.empty()) {
@@ -439,32 +447,18 @@ namespace Util
 			}
 
 			// Parse remaining tokens and build style
-			std::vector<std::string> tokens;
-			std::string token;
-			for (char c : stem) {
-				if (c == '-' || c == '_' || c == ' ') {
-					if (!token.empty()) {
-						tokens.push_back(token);
-						token.clear();
-					}
-				} else {
-					token += c;
-				}
-			}
-			if (!token.empty()) {
-				tokens.push_back(token);
-			}
+			const auto tokens = SplitFontTokens(stem);
 
 			// Build style from all tokens
 			std::string style;
 			for (const auto& t : tokens) {
 				if (!style.empty()) {
-					style += " ";
+					style += ' ';
 				}
 				style += t;
 			}
 
-			if (style.empty() || ToLowerCopy(style) == lowerFamily) {
+			if (style.empty() || Util::ToLower(style) == lowerFamily) {
 				style = "Regular";
 			}
 			return style;
@@ -498,36 +492,9 @@ namespace Util
 			return display;
 		}
 
-		// Helper function to format any font filename into a user-friendly display name
-		std::string FormatFontDisplayName(const std::string& filename)
-		{
-			if (filename.empty()) {
-				return "Unknown";
-			}
-
-			std::filesystem::path filePath(filename);
-			std::string stem = filePath.stem().string();
-
-			if (stem.empty()) {
-				return "Unknown";
-			}
-
-			// Remove common font file prefixes if present
-			std::vector<std::string> prefixes = { "Font-", "Font_", "TTF-", "TTF_" };
-			for (const auto& prefix : prefixes) {
-				if (stem.size() > prefix.size() &&
-					ToLowerCopy(stem.substr(0, prefix.size())) == ToLowerCopy(prefix)) {
-					stem = stem.substr(prefix.size());
-					break;
-				}
-			}
-
-			return ToDisplayLabel(stem);
-		}
-
 		int StyleRank(const std::string& style)
 		{
-			std::string lower = ToLowerCopy(style);
+			std::string lower = Util::ToLower(style);
 			struct WeightRank
 			{
 				const char* token;
@@ -584,10 +551,10 @@ namespace Util
 			Catalog catalog;
 			try {
 				auto fontsPath = Util::PathHelpers::GetFontsPath();
-				logger::debug("DiscoverFontCatalog: Scanning fonts directory: {}", fontsPath.string());
+				logger::debug("DiscoverFontCatalog: Scanning fonts directory: {}", Util::PathHelpers::ToUtf8(fontsPath));
 
 				if (!std::filesystem::exists(fontsPath)) {
-					logger::warn("DiscoverFontCatalog: Fonts directory does not exist: {}", fontsPath.string());
+					logger::warn("DiscoverFontCatalog: Fonts directory does not exist: {}", Util::PathHelpers::ToUtf8(fontsPath));
 					cachedCatalog = catalog;  // Cache empty result
 					return catalog;
 				}
@@ -599,8 +566,7 @@ namespace Util
 						continue;
 					}
 
-					auto extension = entry.path().extension().string();
-					std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+					const auto extension = Util::ToLower(Util::PathHelpers::ToUtf8(entry.path().extension()));
 					if (extension != ".ttf" && extension != ".otf") {
 						continue;
 					}
@@ -609,17 +575,22 @@ namespace Util
 					try {
 						relativePath = NormalizeRelativeFontPath(fontsPath, entry.path());
 					} catch (const std::exception& e) {
-						logger::warn("DiscoverFontCatalog: Unable to relativize '{}': {}", entry.path().string(), e.what());
+						logger::warn("DiscoverFontCatalog: Unable to relativize '{}': {}", Util::PathHelpers::ToUtf8(entry.path()), e.what());
 						continue;
 					}
 
-					std::filesystem::path relPath(relativePath);
+					const auto relPath = Util::PathHelpers::FromUtf8(relativePath);
+					// Skip leftover Fonts/Icons trees from older packages; icon fonts now live
+					// under Icons/glyphs and are loaded explicitly by ThemeManager.
+					if (auto it = relPath.begin(); it != relPath.end() && _wcsicmp(it->c_str(), L"Icons") == 0) {
+						continue;
+					}
 					std::string family = ExtractFamilyName(relPath);
 					if (family.empty()) {
-						family = relPath.stem().string();
+						family = Util::PathHelpers::ToUtf8(relPath.stem());
 					}
 					std::string style = ExtractStyleName(relPath, family);
-					std::string familyKey = ToLowerCopy(family);
+					std::string familyKey = Util::ToLower(family);
 					size_t familyIdx;
 					auto found = familyIndex.find(familyKey);
 					if (found == familyIndex.end()) {
@@ -710,7 +681,7 @@ namespace Util
 				return nullptr;
 			}
 
-			for (const char* candidate : {"Regular", "Normal", "Book"}) {
+			for (const char* candidate : { "Regular", "Normal", "Book" }) {
 				const int idx = FindStyleIndex(family, candidate);
 				if (Util::IEquals(family.styles[idx].style, candidate)) {
 					return &family.styles[idx];
@@ -720,18 +691,6 @@ namespace Util
 			return &family.styles[family.styles.size() / 2];
 		}
 	}  // namespace Fonts
-
-	std::vector<std::string> DiscoverFonts()
-	{
-		std::vector<std::string> fonts;
-		auto catalog = Fonts::DiscoverFontCatalog();
-		for (const auto& family : catalog.families) {
-			for (const auto& style : family.styles) {
-				fonts.push_back(style.file);
-			}
-		}
-		return fonts;
-	}
 
 	bool ValidateFont(const std::string& fontName)
 	{
@@ -749,7 +708,7 @@ namespace Util
 				return false;
 			}
 
-			std::filesystem::path relative(sanitizedName);
+			const auto relative = Util::PathHelpers::FromUtf8(sanitizedName);
 			std::filesystem::path directPath = fontsPath / relative;
 
 			// Security: Verify the resolved path stays within fonts directory
@@ -759,8 +718,7 @@ namespace Util
 			}
 
 			auto isValidExtension = [](const std::filesystem::path& candidate) {
-				auto extension = candidate.extension().string();
-				std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+				const auto extension = Util::ToLower(Util::PathHelpers::ToUtf8(candidate.extension()));
 				return extension == ".ttf" || extension == ".otf";
 			};
 
@@ -770,13 +728,13 @@ namespace Util
 
 			// Performance: Use cached catalog for case-insensitive search instead of scanning filesystem
 			auto catalog = Fonts::DiscoverFontCatalog();  // Uses cache
-			std::string targetNormalized = ToLowerCopy(relative.generic_string());
-			std::string targetFilename = ToLowerCopy(relative.filename().string());
+			std::string targetNormalized = Util::ToLower(Util::PathHelpers::ToGenericUtf8(relative));
+			std::string targetFilename = Util::ToLower(Util::PathHelpers::ToUtf8(relative.filename()));
 
 			for (const auto& family : catalog.families) {
 				for (const auto& style : family.styles) {
-					std::string fileLower = ToLowerCopy(style.file);
-					std::string filenameLower = ToLowerCopy(std::filesystem::path(style.file).filename().string());
+					std::string fileLower = Util::ToLower(style.file);
+					std::string filenameLower = Util::ToLower(Util::PathHelpers::ToUtf8(Util::PathHelpers::FromUtf8(style.file).filename()));
 
 					if (fileLower == targetNormalized || filenameLower == targetFilename) {
 						return true;

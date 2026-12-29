@@ -1,23 +1,29 @@
 #pragma once
 
 #include <atomic>
+#include <d3d11.h>
 
 struct CloudShadows;
 struct DynamicCubemaps;
 struct VolumetricShadows;
+struct ExtendedHorizon;
 struct ExtendedMaterials;
 struct GrassCollision;
 struct GrassLighting;
 struct GrassOptimizations;
+struct TreeInstancing;
 struct HairSpecular;
-struct HorizonFix;
+struct HiZOcclusion;
 struct IBL;
+struct LightBleedFix;
 struct LightLimitFix;
 struct LinearLighting;
 struct LODBlending;
 struct InteriorSun;
-struct InverseSquareLighting;
-struct ScreenSpaceGI;
+struct PhysicalSky;
+struct RealRain;
+struct RadianceCascades;
+struct RadianceReflections;
 struct ScreenSpaceShadows;
 struct Skylighting;
 struct TerrainVariation;
@@ -26,29 +32,56 @@ struct SubsurfaceScattering;
 struct TerrainBlending;
 struct TerrainHelper;
 struct TerrainShadows;
+struct TreeWind;
 struct UnifiedWater;
+struct VanillaFresnel;
 struct VolumetricLighting;
+class ViewAtmosphere;
 struct WaterEffects;
 struct PerformanceOverlay;
 struct WetnessEffects;
+struct WaterCustomization;
+struct EyeShading;
+struct WindFeature;
 struct ExtendedTranslucency;
+struct ReverseZ;
 struct Upscaling;
 class Profiler;
 struct CSEditor;
 struct Effects11;
 struct ExponentialHeightFog;
 struct HDRDisplay;
+struct PostProcessing;
 struct ScreenshotFeature;
 struct Skin;
+struct SnowCover;
+struct SoftBody;
+struct ParticleSim;
+struct ProceduralLightning;
+struct ProceduralNightSky;
+struct ProceduralSun;
+struct HeatHaze;
+struct Rainbows;
+struct CameraFX;
+struct CapsuleShadows;
+struct NeuralRendering;
+struct HairBacklighting;
+struct NightEye;
+struct FurShells;
+struct SnowDeformation;
+struct SceneManager;
+struct AtmosphericOptics;
 
 class State;
 class Deferred;
 struct TruePBR;
+struct DeveloperTools;
 class RenderDoc;
 class RemoteControl;
 class Menu;
-class WeatherManager;
 class SceneSettingsManager;
+class TerrainHeightMap;
+class HiZPyramid;
 
 namespace SIE
 {
@@ -95,19 +128,24 @@ namespace globals
 		extern CloudShadows cloudShadows;
 		extern DynamicCubemaps dynamicCubemaps;
 		extern VolumetricShadows volumetricShadows;
+		extern ExtendedHorizon extendedHorizon;
 		extern ExtendedMaterials extendedMaterials;
 		extern GrassCollision grassCollision;
 		extern GrassLighting grassLighting;
 		extern GrassOptimizations grassOptimizations;
+		extern TreeInstancing treeInstancing;
 		extern HairSpecular hairSpecular;
-		extern HorizonFix horizonFix;
+		extern HiZOcclusion hiZOcclusion;
 		extern IBL ibl;
+		extern LightBleedFix lightBleedFix;
 		extern LightLimitFix lightLimitFix;
 		extern LinearLighting linearLighting;
 		extern LODBlending lodBlending;
 		extern InteriorSun interiorSun;
-		extern InverseSquareLighting inverseSquareLighting;
-		extern ScreenSpaceGI screenSpaceGI;
+		extern PhysicalSky physicalSky;
+		extern RealRain realRain;
+		extern RadianceCascades radianceCascades;
+		extern RadianceReflections radianceReflections;
 		extern ScreenSpaceShadows screenSpaceShadows;
 		extern Skylighting skylighting;
 		extern TerrainVariation terrainVariation;
@@ -116,22 +154,49 @@ namespace globals
 		extern TerrainBlending terrainBlending;
 		extern TerrainHelper terrainHelper;
 		extern TerrainShadows terrainShadows;
+		extern TreeWind treeWind;
 		extern UnifiedWater unifiedWater;
+		extern VanillaFresnel vanillaFresnel;
 		extern VolumetricLighting volumetricLighting;
+		extern ViewAtmosphere viewAtmosphere;
+		extern WaterCustomization waterCustomization;
+		extern EyeShading eyeShading;
 		extern WaterEffects waterEffects;
 		extern PerformanceOverlay performanceOverlay;
 		extern WetnessEffects wetnessEffects;
+		extern WindFeature wind;
 		extern ExtendedTranslucency extendedTranslucency;
+		extern ReverseZ reverseZ;
 		extern Upscaling upscaling;
 		extern HDRDisplay hdrDisplay;
 		extern Effects11 effects11;
+		extern DeveloperTools developerTools;
+		// Developer Tools components, not features: driven by developerTools.
 		extern RenderDoc renderDoc;
 		extern RemoteControl remoteControl;
 		extern ScreenshotFeature screenshotFeature;
 		extern CSEditor csEditor;
 		extern ExponentialHeightFog exponentialHeightFog;
 		extern TruePBR truePBR;
+		extern PostProcessing postProcessing;
 		extern Skin skin;
+		extern SnowCover snowCover;
+		extern SoftBody softBody;
+		extern ParticleSim particleSim;
+		extern ProceduralLightning proceduralLightning;
+		extern ProceduralNightSky proceduralNightSky;
+		extern ProceduralSun proceduralSun;
+		extern HeatHaze heatHaze;
+		extern Rainbows rainbows;
+		extern CameraFX cameraFX;
+		extern CapsuleShadows capsuleShadows;
+		extern NeuralRendering neuralRendering;
+		extern HairBacklighting hairBacklighting;
+		extern NightEye nightEye;
+		extern FurShells furShells;
+		extern SnowDeformation snowDeformation;
+		extern SceneManager sceneManager;
+		extern AtmosphericOptics atmosphericOptics;
 
 	}
 
@@ -208,6 +273,7 @@ namespace globals
 		extern float* deltaTime;
 		extern RE::BSUtilityShader* utilityShader;
 		extern RE::PlayerCharacter* player;
+		extern RE::BGSGrassManager* grassManager;
 		extern RE::Sky* sky;
 		extern RE::UI* ui;
 		extern RE::Calendar* calendar;
@@ -217,7 +283,7 @@ namespace globals
 
 		extern RE::BSGraphics::PixelShader** currentPixelShader;
 		extern RE::BSGraphics::VertexShader** currentVertexShader;
-		extern REX::EnumSet<RE::BSGraphics::ShaderFlags, uint32_t>* stateUpdateFlags;
+		extern REX::TEnumSet<RE::BSGraphics::ShaderFlags, uint32_t>* stateUpdateFlags;
 
 		extern RE::Setting* bEnableLandFade;
 		extern RE::Setting* bShadowsOnGrass;
@@ -227,6 +293,13 @@ namespace globals
 
 		extern D3D11_MAPPED_SUBRESOURCE* mappedFrameBuffer;
 		extern FrameBufferCache frameBufferCached;
+		/** @brief PerFrame as the world batches left it; frameBufferCached also sees screen-space and menu cameras. */
+		extern FrameBufferCache worldFrameBufferCached;
+		/** @brief State::frameCount when worldFrameBufferCached was captured. */
+		extern uint32_t worldFrameBufferFrame;
+
+		/** @brief This frame's world PerFrame, or frameBufferCached when no world was rendered this frame. */
+		const FrameBufferCache& GetWorldFrameBuffer();
 	}
 
 	namespace rtti
@@ -248,7 +321,8 @@ namespace globals
 	extern Menu* menu;
 	extern SIE::ShaderCache* shaderCache;
 	extern Profiler* profiler;
-	extern WeatherManager* weatherManager;
+	extern TerrainHeightMap* terrainHeightMap;
+	extern HiZPyramid* hiZPyramid;
 	extern SceneSettingsManager* sceneSettingsManager;
 
 	/** @brief Initializes core singletons (ShaderCache, State, Menu, Deferred). Called once at plugin load. */

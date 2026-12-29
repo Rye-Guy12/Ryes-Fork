@@ -20,16 +20,25 @@ public:
 	void LoadWeatherList();
 	void LoadLocationWeather();
 
+	/** @brief Looks up a listed weather independently of EnableMultipleWeathers. */
 	WeatherEntry* FindWeatherEntry(uint32_t weatherID);
+
+	/** @brief The weather IDs of every section that names the entry's file, since an edit belongs to the file. */
+	std::vector<uint32_t> GetWeatherIDsSharingFile(const WeatherEntry& entry) const;
 
 	/// @brief Gets the effective weather ID, checking for location-based overrides first.
 	/// @param actualWeatherID The real weather form ID from the game
 	/// @return Location-mapped weather ID if applicable, otherwise the actual weather ID
 	uint32_t GetEffectiveWeatherID(uint32_t actualWeatherID);
 
+	uint32_t GetWeatherIndex(uint32_t weatherID) const;
+
 	const std::unordered_map<std::string, WeatherEntry>& GetWeatherEntries() const { return weatherEntries; }
 
 	std::unordered_map<std::string, std::string> GetWeatherFiles() const;
+
+	/** @brief Drops the load-order index; ENB weather list and location keys are matched without it. */
+	static constexpr uint32_t LocalFormIDMask = 0x00FFFFFF;
 
 private:
 	std::unordered_map<std::string, WeatherEntry> weatherEntries;

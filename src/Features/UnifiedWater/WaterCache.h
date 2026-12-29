@@ -10,6 +10,9 @@ private:
 	struct RuntimeCache;
 
 public:
+	/** @brief Largest plausible worldspace extent in cells; plugins can set bounds far past any landscape. */
+	static constexpr int32_t kMaxWorldspaceCells = 512;
+
 	/** @brief Describes a single water tile placement with position, size, and water form data. */
 	struct Instruction
 	{
@@ -74,6 +77,8 @@ public:
 	bool IsBuildRunning() const { return async.running.load(); }
 	/** @brief Returns whether the last asynchronous cache build failed. */
 	bool HasBuildFailed() const { return async.failed.load(); }
+	/** @brief Returns whether at least one worldspace cache is loaded. */
+	bool HasCaches() const { return !cacheMap.load(std::memory_order_acquire)->empty(); }
 	/** @brief Returns a thread-safe snapshot of the current build progress. */
 	BuildProgressSnapshot GetBuildProgressSnapshot() const { return buildProgress.Snapshot(); }
 
@@ -133,12 +138,13 @@ private:
 		std::vector<Instruction>* GetInstructions(int32_t lodLevel, int32_t x, int32_t y);
 	};
 
+	/** The monitor is last so it joins before the pool and flags it uses are destroyed. */
 	struct AsyncBuild
 	{
 		std::unique_ptr<BS::thread_pool<>> pool;
-		std::jthread monitor;
 		std::atomic<bool> running{ false };
 		std::atomic<bool> failed{ false };
+		std::jthread monitor;
 	};
 
 	struct BuildProgress
@@ -192,7 +198,6 @@ private:
 	};
 
 	BuildProgress buildProgress;
-	AsyncBuild async;
 
 	using CacheMap = std::unordered_map<std::string, std::shared_ptr<RuntimeCache>>;
 
@@ -202,6 +207,9 @@ private:
 	std::mutex currentCacheMutex;
 	std::shared_ptr<RuntimeCache> currentCache;
 	std::string currentWorldSpace;
+
+	// Last, so the build threads stop before the caches and progress they write are destroyed.
+	AsyncBuild async;
 
 	/** @brief Same as SetCurrentWorldSpace, but assumes currentCacheMutex is already held. */
 	bool SetCurrentWorldSpaceLocked(const RE::TESWorldSpace* worldSpace);
@@ -215,7 +223,9 @@ private:
 	static std::vector<RE::TESWorldSpace*> GetValidWorldSpaces();
 	static void GetLODCoords(int32_t lodLevel, int32_t x, int32_t y, int32_t& outX, int32_t& outY);
 
-	static bool TryGetCellData(RE::TESWorldSpace* worldSpace, RE::TESFileArray* files, int32_t x, int32_t y, RE::FormID& outFormID, float& outWaterHeight, float& outLandHeight, bool resolveFormID);
+	/** @brief The worldspace's plugins as readers private to the calling thread. The engine's Duplicate is not thread-safe. */
+	static std::vector<RE::TESFile*> OpenFiles(const RE::TESWorldSpace* worldSpace);
+	static bool TryGetCellData(RE::TESWorldSpace* worldSpace, const std::vector<RE::TESFile*>& files, int32_t x, int32_t y, RE::FormID& outFormID, float& outWaterHeight, float& outLandHeight, bool resolveFormID);
 	static void ReadWaterData(RE::TESFile* file, float& waterHeight, RE::FormID& formID);
 	static void ReadMinLandHeightData(RE::TESFile* file, float& minHeight);
 

@@ -1,29 +1,75 @@
 #include "D3D.h"
 
+#include "Features/ReverseZ.h"
+#include "Buffer.h"
+#include "Deferred.h"
+#include "Feature.h"
 #include "Features/TerrainBlending.h"
 #include "ShaderCache.h"
+#include "ShaderDDC.h"
 #include "State.h"
 #include "Utils/Format.h"
+#include "Utils/HeightMap.h"
+#include "Utils/Logging.h"
 #include <DDSTextureLoader.h>
 #include <DirectXTex.h>
 #include <d3dcompiler.h>
+#include <fstream>
 #include <mutex>
+#include <optional>
+#include <unordered_set>
 
 namespace Util
 {
+	Texture2D* CreateSquareTexture(uint32_t dim, DXGI_FORMAT format, bool unorderedAccess, const char* name)
+	{
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = dim;
+		desc.Height = dim;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = format;
+		desc.SampleDesc = { 1, 0 };
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (unorderedAccess ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+		auto texture = std::make_unique<Texture2D>(desc, name);
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = format;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		texture->CreateSRV(srvDesc);
+
+		if (unorderedAccess) {
+			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+			uavDesc.Format = format;
+			uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+			texture->CreateUAV(uavDesc);
+		}
+		return texture.release();
+	}
+
+	static_assert(MipChainLength(8, 8, 5) == 4);
+	static_assert(MipChainLength(1920, 1080, 5) == 5);
+	static_assert(MipChainLength(0, 0, 5) == 1);
 
 	ID3D11ShaderResourceView* GetCurrentSceneDepthSRV(bool prefer16bit)
 	{
+		auto renderer = globals::game::renderer;
+		if (!renderer)
+			return nullptr;
+		auto& zPrepassCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
+		if (globals::deferred && globals::deferred->sceneDepthFinal)
+			return REX::W32::AsReal(zPrepassCopy.depthSRV);
+
 		auto& tb = globals::features::terrainBlending;
-		if (tb.loaded && tb.settings.Enabled) {
-			auto* srv = prefer16bit ? (tb.blendedDepthTexture16 ? tb.blendedDepthTexture16->srv.get() : nullptr) : (tb.blendedDepthTexture ? tb.blendedDepthTexture->srv.get() : nullptr);
+		if (tb.loaded && tb.BlendsDepth()) {
+			const bool use16bit = prefer16bit && !globals::features::reverseZ.IsActive();
+			auto* srv = use16bit ? (tb.blendedDepthTexture16 ? tb.blendedDepthTexture16->srv.get() : nullptr) : (tb.blendedDepthTexture ? tb.blendedDepthTexture->srv.get() : nullptr);
 			if (srv)
 				return srv;
 		}
-		auto renderer = globals::game::renderer;
-		if (renderer)
-			return renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV;
-		return nullptr;
+		return REX::W32::AsReal(zPrepassCopy.depthSRV);
 	}
 
 	ID3D11ShaderResourceView* GetSRVFromRTV(const ID3D11RenderTargetView* a_rtv)
@@ -32,8 +78,8 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_rtv == rt.RTV) {
-						return rt.SRV;
+					if (a_rtv == REX::W32::AsReal(rt.RTV)) {
+						return REX::W32::AsReal(rt.SRV);
 					}
 				}
 			}
@@ -47,8 +93,8 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_srv == rt.SRV || a_srv == rt.SRVCopy) {
-						return rt.RTV;
+					if (a_srv == REX::W32::AsReal(rt.SRV) || a_srv == REX::W32::AsReal(rt.SRVCopy)) {
+						return REX::W32::AsReal(rt.RTV);
 					}
 				}
 			}
@@ -64,7 +110,7 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_srv == rt.SRV || a_srv == rt.SRVCopy) {
+					if (a_srv == REX::W32::AsReal(rt.SRV) || a_srv == REX::W32::AsReal(rt.SRVCopy)) {
 						return std::string(magic_enum::enum_name(static_cast<RENDER_TARGET>(i)));
 					}
 				}
@@ -80,7 +126,7 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_rtv == rt.RTV) {
+					if (a_rtv == REX::W32::AsReal(rt.RTV)) {
 						return std::string(magic_enum::enum_name(static_cast<RENDER_TARGET>(i)));
 					}
 				}
@@ -90,6 +136,21 @@ namespace Util
 	}
 
 	GUID WKPDID_D3DDebugObjectNameT = { 0x429b8c22, 0x9188, 0x4b0c, 0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00 };
+
+	namespace
+	{
+		uint64_t MipChainBytes(DXGI_FORMAT a_format, uint32_t a_width, uint32_t a_height, uint32_t a_depth, uint32_t a_mips)
+		{
+			uint64_t bytes = 0;
+			for (uint32_t mip = 0; mip < std::max(a_mips, 1u); mip++) {
+				size_t rowPitch = 0, slicePitch = 0;
+				if (FAILED(DirectX::ComputePitch(a_format, std::max(a_width >> mip, 1u), std::max(a_height >> mip, 1u), rowPitch, slicePitch)))
+					return 0;
+				bytes += uint64_t(slicePitch) * std::max(a_depth >> mip, 1u);
+			}
+			return bytes;
+		}
+	}
 
 	void SetResourceName(ID3D11DeviceChild* Resource, const char* Format, ...)
 	{
@@ -103,46 +164,135 @@ namespace Util
 		int len = _vsnprintf_s(buffer, _TRUNCATE, Format, va);
 		va_end(va);
 
-		Resource->SetPrivateData(WKPDID_D3DDebugObjectNameT, len, buffer);
+		if (len < 0)
+			len = static_cast<int>(strnlen(buffer, sizeof(buffer)));
+		Resource->SetPrivateData(WKPDID_D3DDebugObjectNameT, static_cast<UINT>(len), buffer);
 	}
 
-	struct CustomInclude : public ID3DInclude
+	uint64_t ResourceBytes(ID3D11Resource* a_resource)
 	{
-		HRESULT Open([[maybe_unused]] D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, [[maybe_unused]] LPCVOID pParentData, LPCVOID* ppData, UINT* pBytes) override
-		{
-			std::filesystem::path filePath = pFileName;
-			filePath = L"Data\\Shaders" / filePath;
-
-			std::ifstream file(filePath, std::ios::binary);
-			if (!file.is_open()) {
-				*ppData = NULL;
-				*pBytes = 0;
-				return E_FAIL;
+		if (!a_resource)
+			return 0;
+		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+		a_resource->GetType(&dimension);
+		switch (dimension) {
+		case D3D11_RESOURCE_DIMENSION_BUFFER:
+			{
+				D3D11_BUFFER_DESC desc;
+				static_cast<ID3D11Buffer*>(a_resource)->GetDesc(&desc);
+				return desc.ByteWidth;
 			}
-
-			// Get filesize
-			file.seekg(0, std::ios::end);
-			UINT size = static_cast<UINT>(file.tellg());
-			file.seekg(0, std::ios::beg);
-
-			// Create buffer and read file
-			char* data = new char[size];
-			file.read(data, size);
-			*ppData = data;
-			*pBytes = size;
-			return S_OK;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+			{
+				D3D11_TEXTURE1D_DESC desc;
+				static_cast<ID3D11Texture1D*>(a_resource)->GetDesc(&desc);
+				return MipChainBytes(desc.Format, desc.Width, 1, 1, desc.MipLevels) * std::max(desc.ArraySize, 1u);
+			}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+			{
+				D3D11_TEXTURE2D_DESC desc;
+				static_cast<ID3D11Texture2D*>(a_resource)->GetDesc(&desc);
+				return MipChainBytes(desc.Format, desc.Width, desc.Height, 1, desc.MipLevels) * std::max(desc.ArraySize, 1u) * std::max(desc.SampleDesc.Count, 1u);
+			}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+			{
+				D3D11_TEXTURE3D_DESC desc;
+				static_cast<ID3D11Texture3D*>(a_resource)->GetDesc(&desc);
+				return MipChainBytes(desc.Format, desc.Width, desc.Height, desc.Depth, desc.MipLevels);
+			}
+		default:
+			return 0;
 		}
+	}
 
-		HRESULT Close(LPCVOID pData) override
-		{
-			if (pData)
-				delete[] pData;
-			return S_OK;
-		}
-	};
-
-	ID3D11DeviceChild* CompileShader(const wchar_t* FilePath, const std::vector<std::pair<const char*, const char*>>& Defines, const char* ProgramType, const char* Program)
+	// Per-frame getters would otherwise retry a failed compile every frame.
+	namespace
 	{
+		std::mutex shaderCompileFailuresMutex;
+		std::unordered_set<std::string> shaderCompileFailures;
+		std::uint64_t shaderCompileGeneration = 0;
+	}
+
+	void ClearShaderCompileFailures()
+	{
+		std::lock_guard lock(shaderCompileFailuresMutex);
+		++shaderCompileGeneration;
+		shaderCompileFailures.clear();
+	}
+
+	std::uint64_t GetShaderCompileFailureGeneration()
+	{
+		std::lock_guard lock(shaderCompileFailuresMutex);
+		return shaderCompileGeneration;
+	}
+
+	namespace
+	{
+		std::wstring GetCompileShaderCacheGroup(const std::filesystem::path& a_sourcePath)
+		{
+			std::wstring rel;
+			bool pastShaders = false;
+			for (const auto& part : a_sourcePath.parent_path()) {
+				if (!pastShaders) {
+					if (_wcsicmp(part.c_str(), L"Shaders") == 0)
+						pastShaders = true;
+					continue;
+				}
+				if (!rel.empty())
+					rel += L"/";
+				rel += part.wstring();
+			}
+			return rel.empty() ? std::wstring(L"CompileShader") : L"CompileShader/" + rel;
+		}
+
+		/** @brief True for the targets CreateShaderObject can turn into a shader: only those are read from or written to the cache. */
+		bool IsCacheableTarget(const char* programType)
+		{
+			for (const auto* target : { "ps_5_0", "vs_5_0", "hs_5_0", "ds_5_0", "cs_5_0", "cs_4_0" })
+				if (!_stricmp(programType, target))
+					return true;
+			return false;
+		}
+
+		/**
+		 * @brief Creates the shader object for a CompileShader target.
+		 * @return The device's result; a target without a creation path returns S_OK and no shader.
+		 */
+		HRESULT CreateShaderObject(ID3D11Device* device, const char* programType, ID3DBlob* blob, ID3D11DeviceChild** shader)
+		{
+			*shader = nullptr;
+			const void* code = blob->GetBufferPointer();
+			const SIZE_T size = blob->GetBufferSize();
+			HRESULT result = S_OK;
+			if (!_stricmp(programType, "ps_5_0")) {
+				ID3D11PixelShader* regShader = nullptr;
+				result = device->CreatePixelShader(code, size, nullptr, &regShader);
+				*shader = regShader;
+			} else if (!_stricmp(programType, "vs_5_0")) {
+				ID3D11VertexShader* regShader = nullptr;
+				result = device->CreateVertexShader(code, size, nullptr, &regShader);
+				*shader = regShader;
+			} else if (!_stricmp(programType, "hs_5_0")) {
+				ID3D11HullShader* regShader = nullptr;
+				result = device->CreateHullShader(code, size, nullptr, &regShader);
+				*shader = regShader;
+			} else if (!_stricmp(programType, "ds_5_0")) {
+				ID3D11DomainShader* regShader = nullptr;
+				result = device->CreateDomainShader(code, size, nullptr, &regShader);
+				*shader = regShader;
+			} else if (!_stricmp(programType, "cs_5_0") || !_stricmp(programType, "cs_4_0")) {
+				ID3D11ComputeShader* regShader = nullptr;
+				result = device->CreateComputeShader(code, size, nullptr, &regShader);
+				*shader = regShader;
+			}
+			return result;
+		}
+	}
+
+	ID3D11DeviceChild* CompileShader(const wchar_t* FilePath, const std::vector<std::pair<const char*, const char*>>& Defines, const char* ProgramType, const char* Program, ID3DBlob** OutBlob)
+	{
+		if (OutBlob)
+			*OutBlob = nullptr;
 		auto device = globals::d3d::device;
 
 		CustomInclude include;
@@ -159,7 +309,11 @@ namespace Util
 			}
 		}
 
-		if (globals::state->IsDeveloperMode()) {
+		if (globals::features::reverseZ.IsActive())
+			macros.push_back({ "REVERSE_Z", "" });
+
+		const bool debugCompile = SIE::ShaderCache::IsDebugCompile();
+		if (debugCompile) {
 			macros.push_back({ "D3DCOMPILE_SKIP_OPTIMIZATION", "" });
 			macros.push_back({ "D3DCOMPILE_DEBUG", "" });
 		}
@@ -167,6 +321,15 @@ namespace Util
 		if (!shaderDefines->empty()) {
 			for (unsigned int i = 0; i < shaderDefines->size(); i++)
 				macros.push_back({ shaderDefines->at(i).first.c_str(), shaderDefines->at(i).second.c_str() });
+		}
+
+		for (auto* feature : Feature::GetFeatureList()) {
+			if (!feature->loaded)
+				continue;
+			for (const auto& [name, value] : feature->GetCommonShaderDefines()) {
+				if (std::ranges::none_of(macros, [&](const auto& macro) { return name == macro.Name; }))
+					macros.push_back({ name.data(), value.empty() ? nullptr : value.data() });
+			}
 		}
 		if (!_stricmp(ProgramType, "ps_5_0"))
 			macros.push_back({ "PSHADER", "" });
@@ -191,7 +354,7 @@ namespace Util
 		macros.push_back({ nullptr, nullptr });
 
 		// Compiler setup
-		uint32_t flags = !globals::state->IsDeveloperMode() ? (D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3) : D3DCOMPILE_DEBUG;
+		uint32_t flags = !debugCompile ? (D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3) : D3DCOMPILE_DEBUG;
 		if (globals::state->enablePartialPrecision.load(std::memory_order_relaxed))
 			flags |= D3DCOMPILE_PARTIAL_PRECISION;
 		if (globals::state->enableAvoidFlowControl.load(std::memory_order_relaxed))
@@ -202,47 +365,89 @@ namespace Util
 		if (globals::shaderCache->IsDiskCache())
 			flags |= D3DCOMPILE_SKIP_VALIDATION;
 
-		ID3DBlob* shaderBlob;
-		ID3DBlob* shaderErrors;
+		winrt::com_ptr<ID3DBlob> shaderBlob;
+		winrt::com_ptr<ID3DBlob> shaderErrors;
+
+		const auto failureKey = std::format("{}|{}|{}|{}|{}", str, ProgramType, Program, flags, DefinesToString(macros));
+		std::uint64_t generation;
+		{
+			std::lock_guard lock(shaderCompileFailuresMutex);
+			if (shaderCompileFailures.contains(failureKey))
+				return nullptr;
+			generation = shaderCompileGeneration;
+		}
+		const auto recordFailure = [&]() {
+			std::lock_guard lock(shaderCompileFailuresMutex);
+			// A compile started before an edit must not poison the retry.
+			if (generation == shaderCompileGeneration)
+				shaderCompileFailures.insert(failureKey);
+		};
 
 		if (!std::filesystem::exists(FilePath)) {
 			logger::error("Failed to compile shader; {} does not exist", str);
+			recordFailure();
 			return nullptr;
 		}
+		std::optional<ShaderDDC::Entry> diskEntry;
+		if (globals::shaderCache->IsDiskCache() && IsCacheableTarget(ProgramType)) {
+			diskEntry.emplace(FilePath, L"Data/Shaders", GetCompileShaderCacheGroup(FilePath), macros.data(), Program, ProgramType, flags, 0u, L".cso");
+			if (auto cachedBlob = diskEntry->Load()) {
+				ID3D11DeviceChild* shader = nullptr;
+				if (SUCCEEDED(CreateShaderObject(device, ProgramType, cachedBlob.get(), &shader))) {
+					Util::SetResourceName(shader, "%s:%s", str.c_str(), Program);
+					logger::debug("Loaded {} from {}", str, Util::WStringToString(diskEntry->GetPath()));
+					if (OutBlob)
+						cachedBlob.copy_to(OutBlob);
+					return shader;
+				}
+				logger::warn("Discarding cached shader {} rejected by the device", Util::WStringToString(diskEntry->GetPath()));
+				DeleteFileW(diskEntry->GetPath().c_str());
+			}
+		}
+
 		logger::debug("Compiling {} with {}", str, DefinesToString(macros));
-		if (FAILED(D3DCompileFromFile(FilePath, macros.data(), &include, Program, ProgramType, flags, 0, &shaderBlob, &shaderErrors))) {
+		if (FAILED(D3DCompileFromFile(FilePath, macros.data(), &include, Program, ProgramType, flags, 0, shaderBlob.put(), shaderErrors.put()))) {
 			logger::warn("Shader compilation failed:\n\n{}", shaderErrors ? static_cast<char*>(shaderErrors->GetBufferPointer()) : "Unknown error");
+			recordFailure();
 			return nullptr;
 		}
 		if (shaderErrors)
 			logger::debug("Shader logs:\n{}", static_cast<char*>(shaderErrors->GetBufferPointer()));
-		if (!_stricmp(ProgramType, "ps_5_0")) {
-			ID3D11PixelShader* regShader;
-			DX::ThrowIfFailed(device->CreatePixelShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &regShader));
-			return regShader;
-		} else if (!_stricmp(ProgramType, "vs_5_0")) {
-			ID3D11VertexShader* regShader;
-			DX::ThrowIfFailed(device->CreateVertexShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &regShader));
-			return regShader;
-		} else if (!_stricmp(ProgramType, "hs_5_0")) {
-			ID3D11HullShader* regShader;
-			DX::ThrowIfFailed(device->CreateHullShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &regShader));
-			return regShader;
-		} else if (!_stricmp(ProgramType, "ds_5_0")) {
-			ID3D11DomainShader* regShader;
-			DX::ThrowIfFailed(device->CreateDomainShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &regShader));
-			return regShader;
-		} else if (!_stricmp(ProgramType, "cs_5_0")) {
-			ID3D11ComputeShader* regShader;
-			DX::ThrowIfFailed(device->CreateComputeShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &regShader));
-			return regShader;
-		} else if (!_stricmp(ProgramType, "cs_4_0")) {
-			ID3D11ComputeShader* regShader;
-			DX::ThrowIfFailed(device->CreateComputeShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &regShader));
-			return regShader;
-		}
+		if (diskEntry && !diskEntry->Store(shaderBlob.get()))
+			logger::debug("Failed to write utility shader cache entry {}", Util::WStringToString(diskEntry->GetPath()));
 
-		return nullptr;
+		ID3D11DeviceChild* shader = nullptr;
+		// Returned as a failure, not thrown: async callers read the result through a future.
+		if (const HRESULT hr = CreateShaderObject(device, ProgramType, shaderBlob.get(), &shader); FAILED(hr)) {
+			logger::warn("Shader creation failed for {}:{} (0x{:08X})", str, Program, static_cast<uint32_t>(hr));
+			recordFailure();
+			return nullptr;
+		}
+		Util::SetResourceName(shader, "%s:%s", str.c_str(), Program);
+		if (OutBlob && shader)
+			shaderBlob.copy_to(OutBlob);
+		return shader;
+	}
+
+	bool SupportsMaterialAlpha(DXGI_FORMAT format)
+	{
+		static constexpr std::array formats{
+			DXGI_FORMAT_BC2_UNORM,
+			DXGI_FORMAT_BC3_UNORM,
+			DXGI_FORMAT_BC7_UNORM,
+			DXGI_FORMAT_R8G8B8A8_UNORM,
+			DXGI_FORMAT_R8G8B8A8_SNORM,
+			DXGI_FORMAT_B8G8R8A8_UNORM,
+			DXGI_FORMAT_B4G4R4A4_UNORM,
+			DXGI_FORMAT_A8_UNORM,
+			DXGI_FORMAT_R10G10B10A2_UNORM,
+			DXGI_FORMAT_R16G16B16A16_UNORM,
+			DXGI_FORMAT_R16G16B16A16_SNORM,
+			DXGI_FORMAT_R16G16B16A16_FLOAT,
+			DXGI_FORMAT_R32G32B32A32_FLOAT
+		};
+
+		return std::ranges::contains(formats, DirectX::MakeLinear(format));
 	}
 
 	// RAII wrapper for D3D mapped resources
@@ -310,11 +515,10 @@ namespace Util
 		const UINT pixelCount = desc.Width * desc.Height;
 		const UINT largeTextureThreshold = 1024 * 1024;  // 1 megapixel
 		if (pixelCount > largeTextureThreshold) {
-			static std::once_flag largeTextureWarning;
-			std::call_once(largeTextureWarning, [&]() {
+			static Util::OnceFlag largeTextureWarning;
+			if (largeTextureWarning.First())
 				logger::warn("ApplyHighlightTintToTexture: Processing large texture ({}x{} = {} pixels). Consider using compute shader for better performance. This warning will only be shown once.",
 					desc.Width, desc.Height, pixelCount);
-			});
 		}  // Create a temporary staging texture to read from
 		ID3D11Texture2D* stagingTexture = nullptr;
 		desc.Usage = D3D11_USAGE_STAGING;
@@ -457,8 +661,11 @@ namespace Util
 		namespace fs = std::filesystem;
 
 		DirectX::ScratchImage cpuImage;
-		if (const auto hr = CaptureTexture(device, context, tex, cpuImage); FAILED(hr))
-			return hr;
+		{
+			const RendererLock lock(*globals::game::renderer);
+			if (const auto hr = CaptureTexture(device, context, tex, cpuImage); FAILED(hr))
+				return hr;
+		}
 
 		const auto parent = path.parent_path();
 		std::error_code ec;
@@ -530,5 +737,165 @@ namespace Util
 		}
 
 		return S_OK;
+	}
+
+	namespace
+	{
+		HRESULT LoadDDSImageFromResource(const char* filename, DirectX::ScratchImage& image)
+		{
+			if (!filename || !*filename) {
+				return E_INVALIDARG;
+			}
+			RE::BSResourceNiBinaryStream stream(filename);
+			if (!stream.good()) {
+				return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+			}
+			const auto size = stream.stream->totalSize;
+			if (!size) {
+				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+			}
+			std::vector<uint8_t> bytes(size);
+			if (!stream.read(bytes.data(), static_cast<uint32_t>(bytes.size()))) {
+				return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+			}
+			return DirectX::LoadFromDDSMemory(bytes.data(), bytes.size(), DirectX::DDS_FLAGS_NONE, nullptr, image);
+		}
+	}
+
+	bool LoadR8HeightMapFromDDS(const std::filesystem::path& path, HeightMap& map)
+	{
+		map = {};
+		DirectX::ScratchImage image;
+		HRESULT result = DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, nullptr, image);
+		// loose file missing, try the archives
+		if (FAILED(result)) {
+			const auto resourcePath = path.lexically_relative(PathHelpers::GetDataPath()).make_preferred().string();
+			result = LoadDDSImageFromResource(resourcePath.c_str(), image);
+		}
+		if (FAILED(result)) {
+			return false;
+		}
+		const auto* source = image.GetImage(0, 0, 0);
+		DirectX::ScratchImage decoded;
+		if (source && source->format == DXGI_FORMAT_BC4_UNORM) {
+			if (SUCCEEDED(DirectX::Decompress(*source, DXGI_FORMAT_R8_UNORM, decoded))) {
+				source = decoded.GetImage(0, 0, 0);
+			}
+		}
+		if (source && source->format == DXGI_FORMAT_R8_UNORM) {
+			return map.Load(static_cast<uint32_t>(source->width), static_cast<uint32_t>(source->height), { source->pixels, source->slicePitch }, source->rowPitch);
+		}
+		logger::warn("CPU height maps require R8_UNORM or BC4_UNORM: {}", path.generic_string());
+		return false;
+	}
+
+	winrt::com_ptr<ID3D11ShaderResourceView> CreateConstantFloatTexture(ID3D11Device* device, float value, const char* name)
+	{
+		if (!device || !name) {
+			throw std::invalid_argument("A device and resource name are required");
+		}
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = 1;
+		desc.Height = 1;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = DXGI_FORMAT_R32_FLOAT;
+		desc.SampleDesc.Count = 1;
+		desc.Usage = D3D11_USAGE_IMMUTABLE;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		const D3D11_SUBRESOURCE_DATA data{ &value, sizeof(value), 0 };
+		winrt::com_ptr<ID3D11Texture2D> texture;
+		DX::ThrowIfFailed(device->CreateTexture2D(&desc, &data, texture.put()));
+		SetResourceName(texture.get(), "%s", name);
+		winrt::com_ptr<ID3D11ShaderResourceView> view;
+		DX::ThrowIfFailed(device->CreateShaderResourceView(texture.get(), nullptr, view.put()));
+		SetResourceName(view.get(), "%s SRV", name);
+		return view;
+	}
+
+	FullscreenPassScope::FullscreenPassScope(ID3D11DeviceContext* a_context) :
+		ctx(a_context)
+	{
+		assert(ctx);
+		// Offset-aware CB getters keep firstConstant/numConstants windows; absent on a pre-11.1 context.
+		ctx->QueryInterface(IID_PPV_ARGS(&ctx1));
+		for (UINT i = 0; i < kCBCount; ++i)
+			psNumConstants[i] = vsNumConstants[i] = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
+		// Save all MRT slots, not just slot 0 — a caller may enter with multiple RTVs bound.
+		ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTV, &savedDSV);
+		ctx->RSGetViewports(&numVP, savedVP);
+		ctx->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
+		ctx->OMGetDepthStencilState(&savedDSState, &savedStencilRef);
+		ctx->VSGetShader(&savedVS, nullptr, nullptr);
+		ctx->PSGetShader(&savedPS, nullptr, nullptr);
+		ctx->GSGetShader(&savedGS, nullptr, nullptr);
+		ctx->HSGetShader(&savedHS, nullptr, nullptr);
+		ctx->DSGetShader(&savedDS, nullptr, nullptr);
+		ctx->RSGetState(&savedRS);
+		ctx->PSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, savedPSSamplers);
+		ctx->PSGetShaderResources(0, kPSSRVCount, savedPSSRVs);
+		if (ctx1) {
+			ctx1->PSGetConstantBuffers1(0, kCBCount, savedPSCBs, psFirstConstant, psNumConstants);
+			ctx1->VSGetConstantBuffers1(0, kCBCount, savedVSCBs, vsFirstConstant, vsNumConstants);
+		} else {
+			ctx->PSGetConstantBuffers(0, kCBCount, savedPSCBs);
+			ctx->VSGetConstantBuffers(0, kCBCount, savedVSCBs);
+		}
+		ctx->IAGetInputLayout(&savedIL);
+		ctx->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, savedVB, savedVBStride, savedVBOffset);
+		ctx->IAGetIndexBuffer(&savedIB, &savedIBFormat, &savedIBOffset);
+		ctx->IAGetPrimitiveTopology(&savedTopology);
+	}
+
+	FullscreenPassScope::~FullscreenPassScope()
+	{
+		// Restore targets before SRVs so an outgoing target cannot suppress a saved input.
+		ID3D11ShaderResourceView* nullSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+		ctx->PSSetShaderResources(0, kPSSRVCount, nullSRVs);
+
+		ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTV, savedDSV);
+		ctx->PSSetShaderResources(0, kPSSRVCount, savedPSSRVs);
+		ctx->RSSetViewports(numVP, savedVP);
+		ctx->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
+		ctx->OMSetDepthStencilState(savedDSState, savedStencilRef);
+		ctx->VSSetShader(savedVS, nullptr, 0);
+		ctx->PSSetShader(savedPS, nullptr, 0);
+		ctx->GSSetShader(savedGS, nullptr, 0);
+		ctx->HSSetShader(savedHS, nullptr, 0);
+		ctx->DSSetShader(savedDS, nullptr, 0);
+		ctx->RSSetState(savedRS);
+		ctx->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, savedPSSamplers);
+		if (ctx1) {
+			ctx1->PSSetConstantBuffers1(0, kCBCount, savedPSCBs, psFirstConstant, psNumConstants);
+			ctx1->VSSetConstantBuffers1(0, kCBCount, savedVSCBs, vsFirstConstant, vsNumConstants);
+		} else {
+			ctx->PSSetConstantBuffers(0, kCBCount, savedPSCBs);
+			ctx->VSSetConstantBuffers(0, kCBCount, savedVSCBs);
+		}
+		ctx->IASetInputLayout(savedIL);
+		ctx->IASetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, savedVB, savedVBStride, savedVBOffset);
+		ctx->IASetIndexBuffer(savedIB, savedIBFormat, savedIBOffset);
+		ctx->IASetPrimitiveTopology(savedTopology);
+
+		SafeReleaseArray(savedRTV);
+		SafeRelease(savedDSV);
+		SafeRelease(savedBlend);
+		SafeRelease(savedDSState);
+		SafeRelease(savedVS);
+		SafeRelease(savedPS);
+		SafeRelease(savedGS);
+		SafeRelease(savedHS);
+		SafeRelease(savedDS);
+		SafeRelease(savedRS);
+		SafeReleaseArray(savedPSSamplers);
+		for (UINT i = 0; i < kPSSRVCount; ++i)
+			SafeRelease(savedPSSRVs[i]);
+		SafeReleaseArray(savedPSCBs);
+		SafeReleaseArray(savedVSCBs);
+		if (ctx1)
+			ctx1->Release();
+		SafeRelease(savedIL);
+		SafeReleaseArray(savedVB);
+		SafeRelease(savedIB);
 	}
 }  // namespace Util

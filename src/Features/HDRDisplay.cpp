@@ -3,11 +3,15 @@
 #include "PCH.h"
 
 #include "Buffer.h"
+#include "CameraFX.h"
 #include "Effects11.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
 #include "LinearLighting.h"
 #include "Menu.h"
+#include "NightEye.h"
+#include "PostProcessing.h"
+#include "ScreenshotFeature.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Upscaling.h"
@@ -237,16 +241,97 @@ namespace
 	{
 		static void thunk(int64_t a1)
 		{
+			globals::features::screenshotFeature.SnapshotCleanScene();
 			globals::features::hdrDisplay.SetUIBuffer();
+			globals::features::cameraFX.DrawBeforeInterface();
 			func(a1);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	// While a menu pauses the game, post-processing renders once into kMENUBG and this copies it to kFRAMEBUFFER
+	// every frame. ApplyHDR composites over hdrTexture, so the copy has to land there.
+	struct HDR_MenuBackground_Draw
+	{
+		static void thunk()
+		{
+			auto& hdr = globals::features::hdrDisplay;
+			hdr.RedirectFramebuffer();
+			globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+			func();
+			// The copy carries no Night Eye grade, so let it grade this frame when it draws into the same target.
+			const auto& framebuffer = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
+			if (globals::features::cameraFX.GetSceneTarget().rtv == REX::W32::AsReal(framebuffer.RTV))
+				globals::features::nightEye.MarkWorldPostProcessed();
+			hdr.RestoreFramebuffer();
+			globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	// Bink movies draw into kFRAMEBUFFER outside both redirects, so ApplyHDR would overwrite them.
+	// Route the draw into the UI buffer like the interface; the Present path undoes it.
+	struct HDR_Movie_Draw
+	{
+		static void thunk(void* a_movie)
+		{
+			auto& hdr = globals::features::hdrDisplay;
+			if (hdr.settings.enableHDR && !hdr.framebufferRedirected && hdr.hdrTexture && hdr.hdrTexture->rtv) {
+				const float clearColor[4]{};
+				globals::d3d::context->ClearRenderTargetView(hdr.hdrTexture->rtv.get(), clearColor);
+				hdr.movieDrawnFrame = globals::state->frameCount;
+				hdr.SetUIBuffer();
+			}
+
+			func(a_movie);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 }
 
+namespace
+{
+	const char* GetSwapChainFormatName(DXGI_FORMAT a_format)
+	{
+		switch (a_format) {
+		case DXGI_FORMAT_R10G10B10A2_UNORM:
+			return "R10G10B10A2_UNORM (HDR10)";
+		case DXGI_FORMAT_R16G16B16A16_FLOAT:
+			return "R16G16B16A16_FLOAT (scRGB)";
+		case DXGI_FORMAT_R8G8B8A8_UNORM:
+			return "R8G8B8A8_UNORM (SDR 8-bit)";
+		case DXGI_FORMAT_B8G8R8A8_UNORM:
+			return "B8G8R8A8_UNORM (SDR 8-bit)";
+		default:
+			return "other";
+		}
+	}
+
+	DXGI_FORMAT GetPresentSwapChainFormat()
+	{
+		auto& upscaling = globals::features::upscaling;
+		if (upscaling.d3d12SwapChainActive)
+			return upscaling.dx12SwapChain.swapChainDesc.Format;
+		DXGI_SWAP_CHAIN_DESC desc{};
+		if (globals::d3d::swapChain && SUCCEEDED(globals::d3d::swapChain->GetDesc(&desc)))
+			return desc.BufferDesc.Format;
+		return DXGI_FORMAT_UNKNOWN;
+	}
+}
+
 bool HDRDisplay::isHDRMonitor = false;
 bool HDRDisplay::isHDRCapableMonitor = false;
 bool HDRDisplay::wasExclusiveFullscreen = false;
+
+void HDRDisplay::HoldHDROffWithoutHDRSwapChain()
+{
+	if (swapChainSupportsHDR || !settings.enableHDR)
+		return;
+	settings.enableHDR = false;
+	hdrHeldOffBySwapChain = true;
+	logger::warn("[HDR] HDR held off: the swap chain is {}, which cannot carry an HDR signal. Another mod may be creating the swap chain.",
+		GetSwapChainFormatName(presentFormat));
+}
 
 bool HDRDisplay::DetectHDR()
 {
@@ -313,14 +398,12 @@ void HDRDisplay::DrawSettings()
 
 	// Disable the checkbox only when no HDR monitor is detected AND HDR is not already on
 	// (allow disabling HDR even on SDR if it was enabled from saved settings).
-	if (!isHDRMonitor && !currentEnableHDR) {
-		ImGui::BeginDisabled();
-	}
-
-	if (ImGui::Checkbox(T(TKEY("enable_hdr"), "Enable HDR"), &currentEnableHDR)) {
-		{
+	{
+		auto _ = Util::DisableGuard(!swapChainSupportsHDR || (!isHDRMonitor && !currentEnableHDR));
+		if (ImGui::Checkbox(T(TKEY("enable_hdr"), "Enable HDR"), &currentEnableHDR)) {
 			std::lock_guard<std::mutex> lock(settingsMutex);
 			settings.enableHDR = currentEnableHDR;
+			HoldHDROffWithoutHDRSwapChain();
 			if (settings.enableHDR && !oldEnableHDR) {
 				logger::info("HDR: enableHDR changed to: true");
 				UpdateHDRData();
@@ -333,12 +416,10 @@ void HDRDisplay::DrawSettings()
 		}
 	}
 
-	if (!isHDRMonitor && !oldEnableHDR) {
-		ImGui::EndDisabled();
-	}
-
 	if (auto _tt = Util::HoverTooltipWrapper()) {
-		if (isHDRMonitor) {
+		if (!swapChainSupportsHDR) {
+			ImGui::TextUnformatted(T(TKEY("enable_hdr_tooltip_sdr_swap_chain"), "The game's swap chain is 8-bit SDR, so HDR output is unavailable this session."));
+		} else if (isHDRMonitor) {
 			ImGui::TextUnformatted(T(TKEY("enable_hdr_tooltip"), "Enable HDR output. Matches vanilla visuals with extended dynamic range."));
 		} else if (isHDRCapableMonitor) {
 			ImGui::TextUnformatted(T(TKEY("enable_hdr_tooltip_windows_off"), "Monitor supports HDR but Windows HDR is off. Enable HDR in Windows Display Settings, then restart the game."));
@@ -347,10 +428,16 @@ void HDRDisplay::DrawSettings()
 		}
 	}
 
+	if (!swapChainSupportsHDR) {
+		ImGui::Spacing();
+		Util::Text::WrappedWarning(T(TKEY("sdr_swap_chain_warning"), "HDR is unavailable: the game's swap chain is 8-bit SDR, so HDR output would look grey and washed out."));
+		Util::Text::WrappedWarning(T(TKEY("sdr_swap_chain_warning_detail"), "Another mod (an ENB or ReShade d3d11.dll, a display tweak) may be creating the swap chain. Your Enable HDR choice is kept and returns once the swap chain supports HDR."));
+	}
+
 	// Advanced override button — shown when HDR is neither active nor auto-detected
-	if (!isHDRMonitor && !oldEnableHDR) {
+	if (!isHDRMonitor && !oldEnableHDR && swapChainSupportsHDR) {
 		ImGui::SameLine();
-		if (ImGui::Button(T(TKEY("advanced"), "Advanced"))) {
+		if (Util::Button(T(TKEY("advanced"), "Advanced"))) {
 			bool dontShowWarning;
 			{
 				std::lock_guard<std::mutex> lock(settingsMutex);
@@ -366,6 +453,7 @@ void HDRDisplay::DrawSettings()
 					std::lock_guard<std::mutex> lock(settingsMutex);
 					settings.enableHDR = true;
 					logger::info("HDR: enableHDR changed to: true (advanced override, warning suppressed)");
+					HoldHDROffWithoutHDRSwapChain();
 					UpdateHDRData();
 					UpdateSwapChainColorSpace();
 				}
@@ -408,17 +496,16 @@ void HDRDisplay::DrawSettings()
 		};
 		const char* forceEnableLabel = T(TKEY("force_enable_hdr"), "Force Enable HDR");
 		const char* cancelLabel = T(TKEY("cancel"), "Cancel");
-		const float buttonWidth = std::max({
-			ThemeManager::Constants::POPUP_BUTTON_WIDTH * Util::GetUIScale(),
+		const float buttonWidth = std::max({ ThemeManager::Constants::POPUP_BUTTON_WIDTH * Util::GetUIScale(),
 			buttonWidthForLabel(forceEnableLabel),
-			buttonWidthForLabel(cancelLabel)
-		});
+			buttonWidthForLabel(cancelLabel) });
 
-		if (ImGui::Button(forceEnableLabel, ImVec2(buttonWidth, 0))) {
+		if (Util::Button(forceEnableLabel, ImVec2(buttonWidth, 0))) {
 			{
 				std::lock_guard<std::mutex> lock(settingsMutex);
 				settings.enableHDR = true;
 				logger::info("HDR: enableHDR changed to: true (forced override)");
+				HoldHDROffWithoutHDRSwapChain();
 				UpdateHDRData();
 				UpdateSwapChainColorSpace();
 			}
@@ -427,7 +514,7 @@ void HDRDisplay::DrawSettings()
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(cancelLabel, ImVec2(buttonWidth, 0))) {
+		if (Util::Button(cancelLabel, ImVec2(buttonWidth, 0))) {
 			{
 				std::lock_guard<std::mutex> lock(settingsMutex);
 				settings.enableHDR = false;
@@ -479,7 +566,7 @@ void HDRDisplay::DrawSettings()
 			currentPeakNits = settings.hdrPeakNits;
 		}
 
-		ImGui::SliderInt(T(TKEY("paper_white_nits"), "Paper White (nits)"), reinterpret_cast<int*>(&currentPaperWhite), 80, 500);
+		ImGui::SliderInt(T(TKEY("paper_white_nits"), "Paper White (nits)"), reinterpret_cast<int*>(&currentPaperWhite), 80, 500, "%d", ImGuiSliderFlags_AlwaysClamp);
 		{
 			std::lock_guard<std::mutex> lock(settingsMutex);
 			if (currentPaperWhite >= settings.hdrPeakNits) {
@@ -495,7 +582,14 @@ void HDRDisplay::DrawSettings()
 			ImGui::TextUnformatted(T(TKEY("paper_white_tooltip_1"), "203 nits is the ITU BT.2408 reference. Increase for a brighter image."));
 		}
 
-		ImGui::SliderInt(T(TKEY("peak_brightness_nits"), "Peak Brightness (nits)"), reinterpret_cast<int*>(&currentPeakNits), 400, 10000);
+		// Under AutoHDR, show the capped range without overwriting the stored native peak unless edited
+		const bool autoHDRActive = globals::features::effects11.ReplacedTonemapperThisFrame();
+		const uint peakSliderMax = autoHDRActive ? kAutoHDRMaxNits : kHdrPeakNitsMax;
+		int displayedPeakNits = static_cast<int>(std::min(currentPeakNits, peakSliderMax));
+		// Logarithmic spreads the common 600-1000 nit range across more of the native slider
+		if (ImGui::SliderInt(T(TKEY("peak_brightness_nits"), "Peak Brightness (nits)"), &displayedPeakNits, kHdrPeakNitsMin, peakSliderMax, "%d",
+				ImGuiSliderFlags_AlwaysClamp | (autoHDRActive ? ImGuiSliderFlags_None : ImGuiSliderFlags_Logarithmic)))
+			currentPeakNits = static_cast<uint>(displayedPeakNits);
 		{
 			std::lock_guard<std::mutex> lock(settingsMutex);
 			if (currentPeakNits <= settings.hdrPaperWhite) {
@@ -510,6 +604,9 @@ void HDRDisplay::DrawSettings()
 			ImGui::TextUnformatted(T(TKEY("peak_brightness_tooltip_0"), "Maximum brightness your display can produce."));
 			ImGui::TextUnformatted(T(TKEY("peak_brightness_tooltip_1"), "Set to match your display's actual peak brightness."));
 		}
+
+		if (autoHDRActive)
+			Util::Text::WrappedWarning(T(TKEY("auto_hdr_peak_cap"), "Effects11 AutoHDR is active: peak brightness is capped at %u nits."), kAutoHDRMaxNits);
 
 		ImGui::TextDisabled(T(TKEY("display_reports_max_nits"), "Display reports: %.0f nits max"), cachedDisplayMaxLuminance);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -527,7 +624,7 @@ void HDRDisplay::DrawSettings()
 			float oldUIBrightness = settings.hdrUIBrightness;
 			float currentUIBrightness = settings.hdrUIBrightness;
 
-			ImGui::SliderFloat(T(TKEY("ui_brightness_multiplier"), "UI Brightness Multiplier"), &currentUIBrightness, 0.5f, 5.0f, "%.2fx");
+			ImGui::SliderFloat(T(TKEY("ui_brightness_multiplier"), "UI Brightness Multiplier"), &currentUIBrightness, 0.5f, 5.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
 			if (oldUIBrightness != currentUIBrightness) {
 				settings.hdrUIBrightness = currentUIBrightness;
 				UpdateHDRData();
@@ -547,6 +644,8 @@ void HDRDisplay::SaveSettings(json& o_json)
 {
 	std::lock_guard<std::mutex> lock(settingsMutex);
 	o_json = settings;
+	if (hdrHeldOffBySwapChain)
+		o_json["enableHDR"] = true;
 }
 
 void HDRDisplay::LoadSettings(json& o_json)
@@ -556,6 +655,11 @@ void HDRDisplay::LoadSettings(json& o_json)
 	bool oldEnableHDR = settings.enableHDR;
 
 	settings = o_json;
+	settings.hdrPeakNits = std::clamp(settings.hdrPeakNits, kHdrPeakNitsMin, kHdrPeakNitsMax);
+	settings.hdrPaperWhite = std::clamp(settings.hdrPaperWhite, 80u, settings.hdrPeakNits - 1);
+	settings.hdrUIBrightness = std::isfinite(settings.hdrUIBrightness) ? std::clamp(settings.hdrUIBrightness, 0.5f, 5.0f) : 1.0f;
+	hdrHeldOffBySwapChain = false;
+	HoldHDROffWithoutHDRSwapChain();
 
 	// Defer auto-detection to SetupResources where the swap chain is available.
 	// DetectHDR() needs globals::d3d::swapChain which isn't valid during early plugin init.
@@ -576,16 +680,24 @@ void HDRDisplay::LoadSettings(json& o_json)
 void HDRDisplay::RestoreDefaultSettings()
 {
 	bool hdrMonitor = DetectHDR();
+	std::lock_guard<std::mutex> lock(settingsMutex);
+	const bool oldEnableHDR = settings.enableHDR;
 	settings.enableHDR = hdrMonitor;
 	settings.hdrPaperWhite = 203;
 	settings.hdrPeakNits = 1000;
 	settings.hdrUIBrightness = 1.0f;
 	settings.dontShowHDRWarning = false;
+	hdrHeldOffBySwapChain = false;
+	HoldHDROffWithoutHDRSwapChain();
+	if (settings.enableHDR != oldEnableHDR) {
+		UpdateHDRData();
+		UpdateSwapChainColorSpace();
+	}
 }
 
-void HDRDisplay::DataLoaded()
+void HDRDisplay::PreCreateRenderTargets()
 {
-	// Use Skyrim's built-in ini setting to upgrade all HDR render targets to 16-bit float format.
+	// Prefs ini is read after plugin load and may clear this; upgrades HDR targets to fp16.
 	auto setting = RE::GetINISetting("bUse64bitsHDRRenderTarget:Display");
 	if (setting) {
 		setting->data.b = true;
@@ -604,6 +716,9 @@ void HDRDisplay::PostPostLoad()
 		stl::detour_thunk<HDR_MenuManagerDrawInterfaceStartHook>(REL::RelocationID(79947, 82084));
 		stl::write_thunk_call<HDR_Main_PostProcessing>(REL::RelocationID(100430, 107148).address() + REL::Relocate(0x1F0, 0x1E7));
 	}
+
+	stl::detour_thunk<HDR_MenuBackground_Draw>(REL::RelocationID(100412, 107130));
+	stl::detour_thunk<HDR_Movie_Draw>(REL::RelocationID(87907, 90279));
 }
 
 void HDRDisplay::SetupResources()
@@ -614,12 +729,19 @@ void HDRDisplay::SetupResources()
 
 	DetectHDR();
 
-	if (pendingAutoDetect) {
-		pendingAutoDetect = false;
+	presentFormat = GetPresentSwapChainFormat();
+	swapChainSupportsHDR = presentFormat == DXGI_FORMAT_UNKNOWN || presentFormat == DXGI_FORMAT_R10G10B10A2_UNORM || presentFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	logger::info("[HDR] Presenting swap chain format: {}", GetSwapChainFormatName(presentFormat));
+
+	{
 		std::lock_guard<std::mutex> lock(settingsMutex);
-		settings.enableHDR = isHDRMonitor;
-		settings.hdrAutoDetected = true;
-		logger::info("[HDR] Auto-configured HDR based on display: {}", isHDRMonitor ? "enabled" : "disabled");
+		if (pendingAutoDetect) {
+			pendingAutoDetect = false;
+			settings.enableHDR = isHDRMonitor;
+			settings.hdrAutoDetected = true;
+			logger::info("[HDR] Auto-configured HDR based on display: {}", isHDRMonitor ? "enabled" : "disabled");
+		}
+		HoldHDROffWithoutHDRSwapChain();
 	}
 
 	cachedDisplayMaxLuminance = GetDisplayMaxLuminance();
@@ -628,6 +750,19 @@ void HDRDisplay::SetupResources()
 	// This ensures outputTexture matches the actual swap chain format for CopyResource
 	UpdateSwapChainColorSpace();
 
+	hdrDataCB = new ConstantBuffer(ConstantBufferDesc<HDRDataCB>(), "HDR::DataCB");
+
+	UpdateHDRData();
+
+	GetHDROutputCS();
+	GetUIBrightnessCS();
+
+	if (settings.enableHDR)
+		CreateHDRTextures();
+}
+
+void HDRDisplay::CreateHDRTextures()
+{
 	auto renderer = globals::game::renderer;
 	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 
@@ -635,21 +770,16 @@ void HDRDisplay::SetupResources()
 	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 
-	main.texture->GetDesc(&texDesc);
-	main.SRV->GetDesc(&srvDesc);
-	main.UAV->GetDesc(&uavDesc);
+	REX::W32::AsReal(main.texture)->GetDesc(&texDesc);
+	REX::W32::AsReal(main.SRV)->GetDesc(&srvDesc);
+	REX::W32::AsReal(main.UAV)->GetDesc(&uavDesc);
 
 	// Get the actual swap chain format for output texture
 	DXGI_FORMAT swapChainFormat = DXGI_FORMAT_R10G10B10A2_UNORM;  // HDR format
 	DXGI_SWAP_CHAIN_DESC scDesc;
 	if (SUCCEEDED(globals::d3d::swapChain->GetDesc(&scDesc))) {
 		swapChainFormat = scDesc.BufferDesc.Format;
-		logger::info("[HDR] Swap chain format: {} ({})", (int)swapChainFormat,
-			swapChainFormat == DXGI_FORMAT_R10G10B10A2_UNORM  ? "R10G10B10A2_UNORM (HDR10)" :
-			swapChainFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? "R16G16B16A16_FLOAT (scRGB)" :
-			swapChainFormat == DXGI_FORMAT_R8G8B8A8_UNORM     ? "R8G8B8A8_UNORM (SDR 8-bit)" :
-			swapChainFormat == DXGI_FORMAT_B8G8R8A8_UNORM     ? "B8G8R8A8_UNORM (SDR 8-bit)" :
-																"other");
+		logger::info("[HDR] Swap chain format: {} ({})", (int)swapChainFormat, GetSwapChainFormatName(swapChainFormat));
 	}
 
 	texDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -699,13 +829,6 @@ void HDRDisplay::SetupResources()
 	rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
 	rtvDesc.Texture2D.MipSlice = 0;
 	uiTexture->CreateRTV(rtvDesc);
-
-	hdrDataCB = new ConstantBuffer(ConstantBufferDesc<HDRDataCB>(), "HDR::DataCB");
-
-	UpdateHDRData();
-
-	GetHDROutputCS();
-	GetUIBrightnessCS();
 
 	UpgradeLDRRenderTargets();
 }
@@ -780,14 +903,14 @@ void HDRDisplay::RedirectFramebuffer()
 
 	auto& fb = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
 
-	savedFramebufferTexture = fb.texture;
-	savedFramebufferSRV = fb.SRV;
-	savedFramebufferRTV = fb.RTV;
+	savedFramebufferTexture = REX::W32::AsReal(fb.texture);
+	savedFramebufferSRV = REX::W32::AsReal(fb.SRV);
+	savedFramebufferRTV = REX::W32::AsReal(fb.RTV);
 
 	// Redirect to hdrTexture (R16G16B16A16_FLOAT) so ISHDR can write values >1.0
-	fb.texture = reinterpret_cast<ID3D11Texture2D*>(hdrTexture->resource.get());
-	fb.SRV = hdrTexture->srv.get();
-	fb.RTV = hdrTexture->rtv.get();
+	fb.texture = REX::W32::CastTo<REX::W32::ID3D11Texture2D>(hdrTexture->resource.get());
+	fb.SRV = REX::W32::AsW32(hdrTexture->srv.get());
+	fb.RTV = REX::W32::AsW32(hdrTexture->rtv.get());
 
 	framebufferRedirected = true;
 }
@@ -799,9 +922,9 @@ void HDRDisplay::RestoreFramebuffer()
 
 	auto& fb = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
 
-	fb.texture = savedFramebufferTexture;
-	fb.SRV = savedFramebufferSRV;
-	fb.RTV = savedFramebufferRTV;
+	fb.texture = REX::W32::AsW32(savedFramebufferTexture);
+	fb.SRV = REX::W32::AsW32(savedFramebufferSRV);
+	fb.RTV = REX::W32::AsW32(savedFramebufferRTV);
 
 	savedFramebufferTexture = nullptr;
 	savedFramebufferSRV = nullptr;
@@ -820,7 +943,7 @@ HDRDisplay::D3D12UIBufferMode HDRDisplay::GetD3D12UIBufferMode()
 	if (!globals::features::upscaling.d3d12SwapChainActive)
 		return mode;
 
-	const bool hdrReady = loaded && hdrDataCB && outputTexture;
+	const bool hdrReady = loaded && settings.enableHDR && hdrDataCB && outputTexture;
 	const bool hdrShaderAvailable = hdrReady && GetHDROutputCS() != nullptr;
 
 	mode.useUIBuffer = hdrShaderAvailable || IsFGCompositingThisFrame();
@@ -855,16 +978,18 @@ void HDRDisplay::SetUIBuffer()
 
 		ID3D11RenderTargetView* targetRTV = uiBufferMode.useUIBuffer ?
 		                                        upscaling.dx12SwapChain.uiBufferWrapped->rtv :
-		                                    uiBufferMode.useFallbackCopy ? fb.RTV :
+		                                    uiBufferMode.useFallbackCopy ? REX::W32::AsReal(fb.RTV) :
 		                                                                   upscaling.dx12SwapChain.swapChainBufferWrapped->rtv;
 
 		if (uiBufferMode.useUIBuffer) {
 			float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			globals::profiler->BeginPass("HDRDisplay::ClearUI");
 			globals::d3d::context->ClearRenderTargetView(targetRTV, clearColor);
+			globals::profiler->EndPass();
 		}
 
-		fb.RTV = targetRTV;
-		globals::d3d::context->OMSetRenderTargets(1, &fb.RTV, nullptr);
+		fb.RTV = REX::W32::AsW32(targetRTV);
+		globals::d3d::context->OMSetRenderTargets(1, REX::W32::AsReal(&fb.RTV), nullptr);
 		return;
 	}
 
@@ -880,14 +1005,16 @@ void HDRDisplay::SetUIBuffer()
 		return;
 
 	if (!savedFramebufferRTV) {
-		savedFramebufferRTV = fb.RTV;
+		savedFramebufferRTV = REX::W32::AsReal(fb.RTV);
 	}
 
 	float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	globals::profiler->BeginPass("HDRDisplay::ClearUI");
 	globals::d3d::context->ClearRenderTargetView(uiTexture->rtv.get(), clearColor);
+	globals::profiler->EndPass();
 
-	fb.RTV = uiTexture->rtv.get();
-	globals::d3d::context->OMSetRenderTargets(1, &fb.RTV, nullptr);
+	fb.RTV = REX::W32::AsW32(uiTexture->rtv.get());
+	globals::d3d::context->OMSetRenderTargets(1, REX::W32::AsReal(&fb.RTV), nullptr);
 }
 
 bool HDRDisplay::UsesDeferredPresentComposite() const
@@ -902,8 +1029,10 @@ void HDRDisplay::SyncFramebufferUIRedirect()
 		return;
 
 	auto& fb = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
-	fb.RTV = uiTexture->rtv.get();
-	globals::d3d::context->OMSetRenderTargets(1, &fb.RTV, nullptr);
+	if (!savedFramebufferRTV && REX::W32::AsReal(fb.RTV) != uiTexture->rtv.get())
+		savedFramebufferRTV = REX::W32::AsReal(fb.RTV);
+	fb.RTV = REX::W32::AsW32(uiTexture->rtv.get());
+	globals::d3d::context->OMSetRenderTargets(1, REX::W32::AsReal(&fb.RTV), nullptr);
 }
 
 namespace
@@ -921,24 +1050,47 @@ namespace
 			if (globals::features::hdrDisplay.IsPresentSuppressed())
 				return S_OK;
 
-			return func(This, SyncInterval, Flags);
+			if (!globals::features::upscaling.d3d12SwapChainActive)
+				globals::features::screenshotFeature.ProcessCaptureRequest();
+
+			return TimedPresent(This, SyncInterval, Flags);
+		}
+
+		/** @brief Calls the real Present and folds its CPU wait into State::smoothPresentTimeMs. */
+		static HRESULT TimedPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
+		{
+			LARGE_INTEGER frequency, presentStart, presentEnd;
+			QueryPerformanceFrequency(&frequency);
+			QueryPerformanceCounter(&presentStart);
+			const HRESULT presentResult = func(swapChain, syncInterval, flags);
+			QueryPerformanceCounter(&presentEnd);
+			const float presentMs = static_cast<float>(static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart));
+			auto& smoothPresentTimeMs = globals::state->smoothPresentTimeMs;
+			smoothPresentTimeMs = smoothPresentTimeMs * 0.95f + presentMs * 0.05f;
+			return presentResult;
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
-	// Vtable slot 35 — patches alpha blend to [One, InvSrcAlpha, Add] when UI is composited from a
+	// Vtable slot 35 — patches alpha blend to accumulate coverage when UI is composited from a
 	// separate buffer. Mods using [InvSrcAlpha, Zero] (e.g. IED) write alpha*(1-alpha) instead
 	// of alpha, causing ~94% scene bleed through opaque windows in the HDROutputCS composite.
+	// Only states set while the UI target is bound are patched, so other passes keep the alpha they write.
+	// The detour is on the runtime's own function, so other plugins' devices come through it too, on any thread. Those
+	// calls go straight on: the state cache and the game's bound target belong to the game's context.
 	struct ID3D11DeviceContext_OMSetBlendState
 	{
 		static void WINAPI thunk(ID3D11DeviceContext* This, ID3D11BlendState* pBlendState, const FLOAT BlendFactor[4], UINT SampleMask)
 		{
-			if (pBlendState) {
+			if (This == globals::d3d::context && pBlendState) {
 				auto& hdr = globals::features::hdrDisplay;
 				const bool d3d11HdrCapture = hdr.loaded && hdr.settings.enableHDR && hdr.uiTexture;
 				const bool fgCapture = globals::features::upscaling.d3d12SwapChainActive;
-				if (d3d11HdrCapture || fgCapture)
-					pBlendState = hdr.GetPatchedAlphaBlendState(pBlendState);
+				if (d3d11HdrCapture || fgCapture) {
+					auto* patched = hdr.GetPatchedAlphaBlendState(pBlendState);
+					if (patched != pBlendState && hdr.IsUICoverageTargetBound(d3d11HdrCapture, fgCapture))
+						pBlendState = patched;
+				}
 			}
 			func(This, pBlendState, BlendFactor, SampleMask);
 		}
@@ -946,17 +1098,35 @@ namespace
 	};
 }
 
-void HDRDisplay::InstallSwapChainPresentHooks(IDXGISwapChain* swapChain)
+void HDRDisplay::InstallSwapChainPresentHooks(IDXGISwapChain* swapChain, std::uintptr_t originalPresent)
 {
-	stl::detour_vfunc<8, SwapChainPresentBottom>(swapChain);
+	stl::detour_vfunc<8, SwapChainPresentBottom>(swapChain, originalPresent);
 	stl::detour_vfunc<35, ID3D11DeviceContext_OMSetBlendState>(globals::d3d::context);
+}
+
+bool HDRDisplay::IsUICoverageTargetBound(bool hdrCapture, bool framebufferIsUI) const
+{
+	winrt::com_ptr<ID3D11RenderTargetView> bound;
+	globals::d3d::context->OMGetRenderTargets(1, bound.put(), nullptr);
+	if (!bound)
+		return false;
+
+	if (hdrCapture && uiTexture && bound.get() == uiTexture->rtv.get())
+		return true;
+	if (!framebufferIsUI)
+		return false;
+	auto& framebuffer = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
+	return bound.get() == REX::W32::AsReal(framebuffer.RTV);
 }
 
 ID3D11BlendState* HDRDisplay::GetPatchedAlphaBlendState(ID3D11BlendState* original)
 {
 	auto it = patchedBlendStateCache.find(original);
 	if (it != patchedBlendStateCache.end())
-		return it->second ? it->second.get() : original;
+		return it->second.patched ? it->second.patched.get() : original;
+
+	auto& entry = patchedBlendStateCache[original];
+	entry.original.copy_from(original);
 
 	D3D11_BLEND_DESC desc{};
 	original->GetDesc(&desc);
@@ -964,29 +1134,25 @@ ID3D11BlendState* HDRDisplay::GetPatchedAlphaBlendState(ID3D11BlendState* origin
 	const int slotCount = desc.IndependentBlendEnable ? 8 : 1;
 	bool needsPatch = false;
 	for (int i = 0; i < slotCount; i++) {
-		const auto& rt = desc.RenderTarget[i];
-		if (rt.BlendEnable &&
-			(rt.SrcBlendAlpha != D3D11_BLEND_ONE ||
-				rt.DestBlendAlpha != D3D11_BLEND_INV_SRC_ALPHA ||
-				rt.BlendOpAlpha != D3D11_BLEND_OP_ADD)) {
-			needsPatch = true;
-			break;
-		}
+		auto& rt = desc.RenderTarget[i];
+		// Draws that only scale the target keep the coverage as they left it, additive ones cover nothing.
+		if (!rt.BlendEnable || rt.SrcBlend == D3D11_BLEND_ZERO)
+			continue;
+		const bool additive = rt.DestBlend == D3D11_BLEND_ONE && rt.BlendOp == D3D11_BLEND_OP_ADD;
+		const auto srcAlpha = additive ? D3D11_BLEND_ZERO : D3D11_BLEND_ONE;
+		const auto destAlpha = additive ? D3D11_BLEND_ONE : D3D11_BLEND_INV_SRC_ALPHA;
+		if (rt.SrcBlendAlpha == srcAlpha && rt.DestBlendAlpha == destAlpha && rt.BlendOpAlpha == D3D11_BLEND_OP_ADD)
+			continue;
+		rt.SrcBlendAlpha = srcAlpha;
+		rt.DestBlendAlpha = destAlpha;
+		rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+		needsPatch = true;
 	}
 
 	if (!needsPatch) {
-		patchedBlendStateCache[original] = nullptr;
 		return original;
 	}
 
-	for (int i = 0; i < slotCount; i++) {
-		auto& rt = desc.RenderTarget[i];
-		if (rt.BlendEnable) {
-			rt.SrcBlendAlpha = D3D11_BLEND_ONE;
-			rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-			rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-		}
-	}
 	if (!desc.IndependentBlendEnable) {
 		for (int i = 1; i < 8; i++)
 			desc.RenderTarget[i] = desc.RenderTarget[0];
@@ -994,25 +1160,25 @@ ID3D11BlendState* HDRDisplay::GetPatchedAlphaBlendState(ID3D11BlendState* origin
 
 	winrt::com_ptr<ID3D11BlendState> patched;
 	if (FAILED(globals::d3d::device->CreateBlendState(&desc, patched.put()))) {
-		patchedBlendStateCache[original] = nullptr;
 		return original;
 	}
 
 	auto* raw = patched.get();
-	patchedBlendStateCache[original] = std::move(patched);
+	entry.patched = std::move(patched);
 	return raw;
 }
 
 HRESULT HDRDisplay::PresentToSwapChain(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
 {
-	return SwapChainPresentBottom::func(swapChain, syncInterval, flags);
+	globals::features::screenshotFeature.ProcessCaptureRequest();
+	return SwapChainPresentBottom::TimedPresent(swapChain, syncInterval, flags);
 }
 
 void HDRDisplay::DrawImGuiForPresent(bool frameGenActive, bool hdrReady)
 {
 	if (frameGenActive) {
 		auto& data = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
-		globals::d3d::context->OMSetRenderTargets(1, &data.RTV, nullptr);
+		globals::d3d::context->OMSetRenderTargets(1, REX::W32::AsReal(&data.RTV), nullptr);
 	} else if (hdrReady && uiTexture && uiTexture->rtv && uiTexture->resource) {
 		ID3D11RenderTargetView* uiRTV = uiTexture->rtv.get();
 		D3D11_TEXTURE2D_DESC texDesc{};
@@ -1030,7 +1196,7 @@ void HDRDisplay::DrawImGuiForPresent(bool frameGenActive, bool hdrReady)
 		}
 	} else {
 		auto& data = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
-		globals::d3d::context->OMSetRenderTargets(1, &data.RTV, nullptr);
+		globals::d3d::context->OMSetRenderTargets(1, REX::W32::AsReal(&data.RTV), nullptr);
 	}
 }
 
@@ -1076,7 +1242,7 @@ HRESULT HDRDisplay::RunPresentChainWithHDR(
 			ClearUIBuffer();
 		}
 		auto& data = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
-		globals::d3d::context->OMSetRenderTargets(1, &data.RTV, nullptr);
+		globals::d3d::context->OMSetRenderTargets(1, REX::W32::AsReal(&data.RTV), nullptr);
 	}
 
 	return presentChain(swapChain, syncInterval, flags);
@@ -1089,7 +1255,7 @@ HRESULT HDRDisplay::HandleSwapChainPresent(
 	const std::function<HRESULT(IDXGISwapChain*, UINT, UINT)>& presentChain)
 {
 	const bool frameGenActive = globals::features::upscaling.d3d12SwapChainActive;
-	const bool hdrReady = loaded && hdrDataCB && outputTexture && (settings.enableHDR || frameGenActive);
+	const bool hdrReady = loaded && hdrDataCB && outputTexture && settings.enableHDR;
 
 	D3D11_VIEWPORT savedViewport{};
 	UINT viewportCount = 1;
@@ -1099,7 +1265,12 @@ HRESULT HDRDisplay::HandleSwapChainPresent(
 	globals::menu->DrawOverlay();
 	globals::d3d::context->RSSetViewports(1, &savedViewport);
 
-	return RunPresentChainWithHDR(swapChain, syncInterval, flags, hdrReady, frameGenActive, presentChain);
+	const HRESULT result = RunPresentChainWithHDR(swapChain, syncInterval, flags, hdrReady, frameGenActive, presentChain);
+
+	if (loaded && settings.enableHDR && hdrDataCB && !hdrTexture)
+		CreateHDRTextures();
+
+	return result;
 }
 
 void HDRDisplay::ClearUIBuffer()
@@ -1111,11 +1282,13 @@ void HDRDisplay::ClearUIBuffer()
 		return;
 
 	float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	globals::profiler->BeginPass("HDRDisplay::ClearUI");
 	globals::d3d::context->ClearRenderTargetView(uiTexture->rtv.get(), clearColor);
+	globals::profiler->EndPass();
 
 	if (savedFramebufferRTV) {
 		auto& data = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
-		data.RTV = savedFramebufferRTV;
+		data.RTV = REX::W32::AsW32(savedFramebufferRTV);
 		savedFramebufferRTV = nullptr;
 	}
 }
@@ -1150,7 +1323,7 @@ void HDRDisplay::ApplyHDR()
 		// - SDR: kFRAMEBUFFER has the tonemapped 0-1 ISHDR output.
 		ID3D11ShaderResourceView* sceneSRV =
 			(settings.enableHDR && hdrTexture && hdrTexture->srv) ? hdrTexture->srv.get() :
-																	framebufferRT.SRV;
+																	REX::W32::AsReal(framebufferRT.SRV);
 
 		// Choose the correct UI buffer based on which path is active.
 		ID3D11ShaderResourceView* uiSRV = nullptr;
@@ -1162,26 +1335,43 @@ void HDRDisplay::ApplyHDR()
 
 		if (!GetHDROutputCS()) {
 			// Fallback: HDR shader files not present - copy kFRAMEBUFFER directly to output
+			globals::profiler->BeginPass("HDRDisplay::BackBufferCopy");
 			if (upscaling.d3d12SwapChainActive) {
 				// SetUIBuffer keeps non-FG fallback UI in kFRAMEBUFFER; FG keeps using
 				// uiBufferWrapped for FidelityFX UI composition.
-				context->CopyResource(upscaling.dx12SwapChain.swapChainBufferWrapped->resource11, framebufferRT.texture);
+				context->CopyResource(upscaling.dx12SwapChain.swapChainBufferWrapped->resource11, REX::W32::AsReal(framebufferRT.texture));
 			} else {
 				ID3D11Texture2D* backBuffer = nullptr;
 				HRESULT hr = globals::d3d::swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
 				if (SUCCEEDED(hr) && backBuffer) {
-					context->CopyResource(backBuffer, framebufferRT.texture);
+					context->CopyResource(backBuffer, REX::W32::AsReal(framebufferRT.texture));
 					backBuffer->Release();
 				}
 			}
+			globals::profiler->EndPass();
 
+			RestoreCleanScene();
 			state->EndPerfEvent();
 			return;
+		}
+
+		auto* wrappedBackBuffer = upscaling.d3d12SwapChainActive ? upscaling.dx12SwapChain.swapChainBufferWrapped : nullptr;
+		if (wrappedBackBuffer && wrappedBackBuffer->uav && wrappedBackBuffer->resource11) {
+			D3D11_TEXTURE2D_DESC backBufferDesc{};
+			wrappedBackBuffer->resource11->GetDesc(&backBufferDesc);
+			const auto& outputDesc = outputTexture->desc;
+			if (backBufferDesc.Width == outputDesc.Width && backBufferDesc.Height == outputDesc.Height && backBufferDesc.Format == outputDesc.Format) {
+				DispatchHDROutput(sceneSRV, uiSRV, wrappedBackBuffer->uav);
+				RestoreCleanScene();
+				state->EndPerfEvent();
+				return;
+			}
 		}
 
 		DispatchHDROutput(sceneSRV, uiSRV, outputTexture->uav.get());
 	}
 
+	globals::profiler->BeginPass("HDRDisplay::BackBufferCopy");
 	if (upscaling.d3d12SwapChainActive) {
 		if (upscaling.dx12SwapChain.swapChainBufferWrapped &&
 			upscaling.dx12SwapChain.swapChainBufferWrapped->resource11 &&
@@ -1196,7 +1386,9 @@ void HDRDisplay::ApplyHDR()
 			backBuffer->Release();
 		}
 	}
+	globals::profiler->EndPass();
 
+	RestoreCleanScene();
 	state->EndPerfEvent();
 }
 
@@ -1274,8 +1466,21 @@ void HDRDisplay::SnapshotCleanScene()
 		cleanSceneCapture->CreateSRV(srvDesc);
 	}
 
+	globals::profiler->BeginPass("HDRDisplay::CleanSceneSnapshot");
 	globals::d3d::context->CopyResource(cleanSceneCapture->resource.get(), hdrTexture->resource.get());
+	globals::profiler->EndPass();
 	cleanSceneCaptureFrame = globals::state->frameCount;
+}
+
+void HDRDisplay::RestoreCleanScene()
+{
+	if (!IsCleanSceneCaptureFresh() || !hdrTexture || !hdrTexture->resource ||
+		!cleanSceneCapture || !cleanSceneCapture->resource)
+		return;
+
+	globals::profiler->BeginPass("HDRDisplay::CleanSceneRestore");
+	globals::d3d::context->CopyResource(hdrTexture->resource.get(), cleanSceneCapture->resource.get());
+	globals::profiler->EndPass();
 }
 
 bool HDRDisplay::IsCleanSceneCaptureFresh() const
@@ -1356,11 +1561,14 @@ void HDRDisplay::UpgradeLDRRenderTargets()
 	auto device = globals::d3d::device;
 
 	static const RE::RENDER_TARGETS::RENDER_TARGET ldrTargets[] = {
+		RE::RENDER_TARGETS::kMENUBG,
 		RE::RENDER_TARGETS::kLDR_DOWNSAMPLE0,
 		RE::RENDER_TARGETS::kLDR_BLURSWAP,
 		RE::RENDER_TARGETS::kBLURFULL_BUFFER,
 		RE::RENDER_TARGETS::kIMAGESPACE_TEMP_COPY,
 		RE::RENDER_TARGETS::kIMAGESPACE_TEMP_COPY2,
+		RE::RENDER_TARGETS::kTEMPORAL_AA_ACCUMULATION_1,
+		RE::RENDER_TARGETS::kTEMPORAL_AA_ACCUMULATION_2,
 		RE::RENDER_TARGETS::kTEMPORAL_AA_UI_ACCUMULATION_1,
 		RE::RENDER_TARGETS::kTEMPORAL_AA_UI_ACCUMULATION_2,
 	};
@@ -1371,16 +1579,16 @@ void HDRDisplay::UpgradeLDRRenderTargets()
 			continue;
 
 		D3D11_TEXTURE2D_DESC origDesc{};
-		rt.texture->GetDesc(&origDesc);
+		REX::W32::AsReal(rt.texture)->GetDesc(&origDesc);
 
 		if (origDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
 			continue;
 
 		SavedRenderTarget saved;
-		saved.texture = rt.texture;
-		saved.RTV = rt.RTV;
-		saved.SRV = rt.SRV;
-		saved.UAV = rt.UAV;
+		saved.texture = REX::W32::AsReal(rt.texture);
+		saved.RTV = REX::W32::AsReal(rt.RTV);
+		saved.SRV = REX::W32::AsReal(rt.SRV);
+		saved.UAV = REX::W32::AsReal(rt.UAV);
 
 		D3D11_TEXTURE2D_DESC newDesc = origDesc;
 		newDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1414,7 +1622,7 @@ void HDRDisplay::UpgradeLDRRenderTargets()
 		ID3D11UnorderedAccessView* newUAV = nullptr;
 		if (rt.UAV) {
 			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-			rt.UAV->GetDesc(&uavDesc);
+			REX::W32::AsReal(rt.UAV)->GetDesc(&uavDesc);
 			uavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 			if (FAILED(device->CreateUnorderedAccessView(newTexture, &uavDesc, &newUAV))) {
@@ -1425,10 +1633,10 @@ void HDRDisplay::UpgradeLDRRenderTargets()
 			}
 		}
 
-		rt.texture = newTexture;
-		rt.RTV = newRTV;
-		rt.SRV = newSRV;
-		rt.UAV = newUAV;
+		rt.texture = REX::W32::AsW32(newTexture);
+		rt.RTV = REX::W32::AsW32(newRTV);
+		rt.SRV = REX::W32::AsW32(newSRV);
+		rt.UAV = REX::W32::AsW32(newUAV);
 
 		savedLDRTargets.push_back({ targetId, saved });
 		logger::info("[HDR] Upgraded render target {} to R16G16B16A16_FLOAT (was format {})", static_cast<int>(targetId), static_cast<int>(origDesc.Format));
@@ -1451,16 +1659,17 @@ void HDRDisplay::RestoreLDRRenderTargets()
 		if (rt.UAV)
 			rt.UAV->Release();
 
-		rt.texture = saved.texture;
-		rt.RTV = saved.RTV;
-		rt.SRV = saved.SRV;
-		rt.UAV = saved.UAV;
+		rt.texture = REX::W32::AsW32(saved.texture);
+		rt.RTV = REX::W32::AsW32(saved.RTV);
+		rt.SRV = REX::W32::AsW32(saved.SRV);
+		rt.UAV = REX::W32::AsW32(saved.UAV);
 	}
 	savedLDRTargets.clear();
 }
 
 void HDRDisplay::ClearShaderCache()
 {
+	patchedBlendStateCache.clear();
 	if (hdrOutputCS) {
 		hdrOutputCS->Release();
 		hdrOutputCS = nullptr;
@@ -1569,7 +1778,7 @@ float4 HDRDisplay::GetSharedDataHDR() const
 		return { 0.0f, 0.0f, 0.0f, 0.0f };
 
 	auto* state = globals::state;
-	const bool isMainOrLoading = state->IsMainOrLoadingMenuOpen();
+	const bool isMainOrLoading = state->IsMainLoadingOrFlatMapOpen();
 	const bool inMenuOrPause = state->IsPausedOrMenuOpen(globals::game::ui);
 
 	float menuSceneEncoding = kHdrMenuSceneGameplay;
@@ -1589,16 +1798,18 @@ float4 HDRDisplay::GetSharedDataHDR() const
 
 HDRDisplay::HDRDataCB HDRDisplay::BuildHDRData() const
 {
-	bool isMainOrLoadingMenu = globals::state->IsMainOrLoadingMenuOpen();
+	bool isMainOrLoadingMenu = globals::state->IsMainOrLoadingMenuOpen() || movieDrawnFrame == globals::state->frameCount;
 	auto* ui = globals::game::ui;
 	bool skipUIComposite = IsFGCompositingThisFrame();
 
 	// Linear Lighting keeps the pipeline linear throughout.
 	// Without it, ISHDR gamma-encodes its output even in HDR mode.
-	bool isSceneLinear = globals::features::linearLighting.settings.enableLinearLighting;
+	// A freeze-frame menu keeps showing the last tonemapped frame without tonemapping again.
+	const auto& effects11 = globals::features::effects11;
+	const bool applyAutoHDR = effects11.ReplacedTonemapperThisFrame() || (effects11.TonemappedLastImage() && !isMainOrLoadingMenu);
+	bool isSceneLinear = globals::features::linearLighting.IsLinearLightingActive() && !applyAutoHDR && !isMainOrLoadingMenu && !globals::state->IsFlatWorldMapOpen();
 
-	// Use user-specified peak brightness for highlights compression
-	float effectivePeakNits = static_cast<float>(settings.hdrPeakNits);
+	float effectivePeakNits = static_cast<float>(applyAutoHDR ? std::min(settings.hdrPeakNits, kAutoHDRMaxNits) : settings.hdrPeakNits);
 
 	HDRDataCB data{};
 	data.enableHDR = settings.enableHDR ? 1.f : 0.f;
@@ -1611,7 +1822,8 @@ HDRDisplay::HDRDataCB HDRDisplay::BuildHDRData() const
 	// TweenMenu = pause UI. ScaleUIBrightnessForFG skips while GameIsPaused(), so HDROutputCS applies the same mid-alpha boost when compositing gamma UI.
 	data.fgTweenMenuMidAlphaBoost = (ui && ui->IsMenuOpen(RE::TweenMenu::MENU_NAME)) ? 1.f : 0.f;
 	data.previewSDR = 0.f;
-	data.applyAutoHDR = globals::features::effects11.ReplacedTonemapperThisFrame() ? 1.f : 0.f;
+	// Effects11 ENB presets are SDR; Jiaye SDR-only tonemappers opt in via Color Grading AutoHDR.
+	data.applyAutoHDR = (applyAutoHDR || globals::features::postProcessing.WantsAutoHDR()) ? 1.f : 0.f;
 	return data;
 }
 

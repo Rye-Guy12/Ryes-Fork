@@ -2,6 +2,27 @@
 #include "Common/FrameBuffer.hlsli"
 #include "Common/SharedData.hlsli"
 
+#if defined(EXTENDED_HORIZON)
+#	include "Common/ExtendedHorizon.hlsli"
+#endif
+
+#if defined(WATER_EFFECTS) && defined(FOGGED) && defined(PSHADER)
+#	include "Common/Color.hlsli"
+#	include "WaterEffects/Underwater.hlsli"
+#endif
+
+namespace DepthOfField
+{
+	// Scene depth above this is sky, which the blur and the fogged variant leave untouched
+#if defined(EXTENDED_HORIZON)
+	// Only the depth clear itself: water past the far plane is folded just inside it
+	// (ExtendedHorizon::FoldedDepth) and is blurred and fogged like the water in front of it
+	static const float SkyDepth = ExtendedHorizon::Enabled() ? ExtendedHorizon::SkyDepthThreshold : 0.999998987;
+#else
+	static const float SkyDepth = 0.999998987;
+#endif
+}
+
 typedef VS_OUTPUT PS_INPUT;
 
 struct PS_OUTPUT
@@ -37,10 +58,10 @@ cbuffer PerGeometry : register(b2)
 void CheckOffsetDepth(float2 center, float2 offset, inout float crossSection,
 	inout float totalDepth)
 {
-	float depth = DepthTex.Sample(DepthSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(invScreenRes.xy * offset + center));
+	float depth = FrameBuffer::ToStandardDepth(DepthTex.Sample(DepthSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(invScreenRes.xy * offset + center)));
 
 	float crossSectionDelta = 0;
-	if (depth > 0.999998987) {
+	if (depth > DepthOfField::SkyDepth) {
 		crossSectionDelta = (1. / 9.);
 	}
 	crossSection += crossSectionDelta;
@@ -82,12 +103,12 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #	endif
 
-	float depthCC = DepthTex.Sample(DepthSampler, adjustedTexCoord);
+	float depthCC = FrameBuffer::ToStandardDepth(DepthTex.Sample(DepthSampler, adjustedTexCoord));
 
 	float crossSection = 0;
 	float avgDepth = depthCC;
 	bool isTooDeep = false;
-	if (dofParams2.w != 0 && depthCC > 0.999998987) {
+	if (dofParams2.w != 0 && depthCC > DepthOfField::SkyDepth) {
 		crossSection = 1. / 9.;
 		float totalDepth = depthCC;
 		CheckOffsetDepth(input.TexCoord, float2(-3, -3), crossSection, totalDepth);
@@ -100,7 +121,7 @@ PS_OUTPUT main(PS_INPUT input)
 		CheckOffsetDepth(input.TexCoord, float2(0, 3), crossSection, totalDepth);
 
 		avgDepth = totalDepth / 9;
-		isTooDeep = avgDepth > 0.999998987;
+		isTooDeep = avgDepth > DepthOfField::SkyDepth;
 	}
 
 	float blurFactor = 0;
@@ -134,8 +155,18 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float3 finalColor = lerp(imageColor, blurColor, blurFactor);
 #	if defined(FOGGED)
-	float fogFactor = (params4.w * saturate((finalDepth - params5.y) / (params5.x - params5.y))) * mask;
-	finalColor = lerp(finalColor, params4.xyz, fogFactor);
+#		if defined(WATER_EFFECTS)
+	[branch] if (SharedData::waterEffectsSettings.Underwater)
+	{
+		const float3 underwater = Underwater::Apply(finalColor, input.TexCoord, depthCC, depthCC > DepthOfField::SkyDepth, params4.xyz, params5.x);
+		finalColor = lerp(finalColor, underwater, mask);
+	}
+	else
+#		endif
+	{
+		float fogFactor = (params4.w * saturate((finalDepth - params5.y) / (params5.x - params5.y))) * mask;
+		finalColor = lerp(finalColor, params4.xyz, fogFactor);
+	}
 #	endif
 
 	psout.Color = float4(finalColor, 1);

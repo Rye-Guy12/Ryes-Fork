@@ -1,13 +1,20 @@
 
 #pragma once
+#include "CSEditor/UndoHistory.h"
 #include "Feature.h"
+#include "Menu/FontAtlasState.h"
+#include "Menu/MenuShortcuts.h"
 #include "Menu/ThemeManager.h"
 #include "Utils/Input.h"
 #include "Utils/Serialize.h"
+#include "Utils/UISurface.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <dxgi1_4.h>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <shared_mutex>
@@ -15,6 +22,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <winrt/base.h>
 
@@ -57,7 +65,7 @@ public:
 	enum class FontRole : std::uint8_t
 	{
 		Body = 0,    // Default UI text
-		Title,       // Large title text (e.g., "Community Shaders" header)
+		Title,       // Large title text (e.g. the product name in the header)
 		Heading,     // Section headers (tabs, category labels)
 		Subheading,  // Subsection headers (feature names, separators)
 		Subtext,     // Smaller secondary text (descriptions, about content)
@@ -116,7 +124,17 @@ public:
 	}
 
 	bool initialized = false;
-	bool IsEnabled = false;
+
+	/** @brief Whether the main menu is open. */
+	bool IsOpen() const { return open; }
+	/** @brief Opens the main menu. */
+	void Open();
+	/** @brief Closes the main menu and saves the State::SELF_SAVING_SETTINGS that changed. */
+	void Close();
+	float openFade = 0.0f;  // 0 = closed, 1 = fully open; eased toward IsOpen() each frame
+
+	/** @brief Eases openFade toward IsOpen(), or snaps to it when the menu fade setting is off. */
+	void UpdateOpenFade(float deltaTime);
 
 	/** @brief Loads menu settings from JSON, including legacy migration */
 	void Load(json& o_json);
@@ -146,6 +164,7 @@ public:
 
 	// Search bar state
 	std::string featureSearch;  // For left pane feature search
+	bool focusFeatureSearch = false;
 	/** @brief Draws the in-game performance/debug overlay */
 	void DrawOverlay();
 	/** @brief Draws the detached weather details editor window */
@@ -157,8 +176,38 @@ public:
 	void RecordDirectInputWheelDelta(std::int32_t delta);
 	/** @brief Returns true if the menu should consume all input (menu open or capturing hotkey) */
 	bool ShouldSwallowInput();
+	void RequestOpen();
+	void BeginToggleKeyRebind();
+	void CancelToggleKeyRebind();
+	bool IsRebindingToggleKey() const;
+	std::string GetToggleKeyName() const;
+	/** @brief Keeps Skyrim's AFK vanity camera off while any CS UI is open (settings, editor, first-time setup). */
+	void SyncVanityCamera();
 	/** @brief Returns true if the free camera preview is in flying mode */
 	bool IsPreviewFlying();
+	/**
+	 * @brief Claims the Escape press ImGui reports this frame for a widget, such as a search field
+	 * clearing its text or a popup closing, so the same press does not also close the CS Editor or
+	 * this menu when the key is released.
+	 */
+	void ConsumeEscape() { escapeConsumed = true; }
+	/** @brief Drops the main menu's undo history, so reloaded saved settings cannot be undone into stale edits. */
+	void ClearUndoHistory() { undoHistory.Forget(""); }
+	/** @brief Registers a target in the main menu's undo history (Ctrl+Z / Ctrl+Y) for the frame its UI is drawn; call before drawing it. */
+	void WatchUndoTarget(UndoHistory::Target target) { undoHistory.Watch(std::move(target)); }
+	/** @brief Queues an undo of the newest change, applied before the next frame draws, as Ctrl+Z does. */
+	void RequestUndo() { pendingUndo = UndoRequest::Undo; }
+	/** @brief Queues a redo of the newest undone change, as Ctrl+Y does. */
+	void RequestRedo() { pendingUndo = UndoRequest::Redo; }
+	/** @brief Whether the main menu's history has a change to undo. */
+	bool CanUndo() const { return undoHistory.CanUndo(); }
+	/** @brief Whether the main menu's history has an undone change to redo. */
+	bool CanRedo() const { return undoHistory.CanRedo(); }
+	/**
+	 * @brief Reads and clears the claim made by ConsumeEscape().
+	 * @return True when a widget claimed the Escape press being released.
+	 */
+	bool TakeConsumedEscape() { return std::exchange(escapeConsumed, false); }
 	/**
 	 * @brief Builds a deterministic string signature from current font configuration.
 	 * @param baseFontSize The base pixel size before per-role scaling.
@@ -172,36 +221,18 @@ public:
 	bool settingSkipCompilationKey = false;
 	bool settingsEffectsToggle = false;
 	bool settingOverlayToggleKey = false;
-	bool settingShaderBlockPrevKey = false;      // Debug: capture shader block prev key
-	bool settingShaderBlockNextKey = false;      // Debug: capture shader block next key
-	bool settingCSEditorToggleKey = false;  // CS Editor toggle key
-	bool settingScreenshotKey = false;           // Screenshot capture key
-	bool settingEffects11ToggleKey = false;      // Effects 11 toggle key
-
-	// Font caching (made public for ThemeManager and OverlayRenderer access)
-	// Marked mutable because they're cache fields that may be updated from const methods
-	float cachedFontSize = ThemeManager::Constants::DEFAULT_FONT_SIZE;  // Tracks whether font has been modified and may require reloading
-	mutable std::string cachedFontName = "Jost/Jost-Regular.ttf";       // Tracks whether font file has changed and may require reloading
-	std::array<std::string, static_cast<size_t>(FontRole::Count)> cachedFontFilesByRole = []() {
-		std::array<std::string, static_cast<size_t>(FontRole::Count)> files{};
-		auto setFile = [&files](FontRole role, std::string value) {
-			files[static_cast<size_t>(role)] = std::move(value);
-		};
-		setFile(FontRole::Body, "Jost/Jost-Regular.ttf");
-		setFile(FontRole::Title, "Jost/Jost-Regular.ttf");
-		setFile(FontRole::Heading, "Jost/Jost-Regular.ttf");
-		setFile(FontRole::Subheading, "Jost/Jost-Regular.ttf");
-		setFile(FontRole::Subtext, "Jost/Jost-Regular.ttf");
-		return files;
-	}();
-	mutable std::array<float, static_cast<size_t>(FontRole::Count)> cachedFontPixelSizesByRole = {};
-	std::string cachedFontSignature;
-	mutable std::array<ImFont*, static_cast<size_t>(FontRole::Count)> loadedFontRoles = {};
+	bool settingShaderBlockPrevKey = false;  // Debug: capture shader block prev key
+	bool settingShaderBlockNextKey = false;  // Debug: capture shader block next key
+	bool settingCSEditorToggleKey = false;   // CS Editor toggle key
+	bool settingScreenshotKey = false;       // Screenshot capture key
+	bool settingEffects11ToggleKey = false;  // Effects 11 toggle key
+	bool settingEffects11EditorKey = false;  // Effects 11 editor key
+	bool settingNeuralRenderingToggleKey = false;
+	bool settingNeuralRenderingCompareKey = false;
+	bool settingNeuralRenderingScaleUpKey = false;
+	bool settingNeuralRenderingScaleDownKey = false;
 
 	// Deferred reload systems (public for SettingsTabRenderer access)
-	bool pendingFontReload = false;
-	bool pendingIconReload = false;
-	bool wantsFontPreviewAtlas = false;  // Set when Fonts tab is opened; gates catalog preview font loading
 	bool pendingCursorReload = false;
 
 	// Display size tracking for cross-session resolution change detection
@@ -218,51 +249,6 @@ public:
 		static constexpr std::uint16_t KEY_PRESSED_MASK = 0x8000;
 	};
 
-	// UI icon textures
-	struct UIIcon
-	{
-		ID3D11ShaderResourceView* texture = nullptr;
-		ImVec2 size = ImVec2(32.0f, 32.0f);
-
-		void Release()
-		{
-			if (texture) {
-				texture->Release();
-				texture = nullptr;
-			}
-		}
-	};
-	struct UIIcons
-	{
-		UIIcon saveSettings;
-		UIIcon loadSettings;
-		UIIcon deleteSettings;
-		UIIcon clearCache;
-		UIIcon logo;                  // New logo icon
-		UIIcon search;                // Search icon for search bars
-		UIIcon featureSettingRevert;  // Feature revert settings icon
-		UIIcon applyToGame;           // Apply changes to game icon (CS editor)
-		UIIcon pauseTime;             // Pause time icon (CS editor)
-		UIIcon undo;                  // Undo icon (CS editor)
-		UIIcon freeCamera;            // Free camera preview icon (CS editor)
-		UIIcon playMode;              // Play mode preview icon (CS editor)
-
-		// Social media/external link icons
-		UIIcon discord;
-
-		// Category icons
-		UIIcon characters;
-		UIIcon display;
-		UIIcon grass;
-		UIIcon lighting;
-		UIIcon sky;
-		UIIcon landscape;
-		UIIcon water;
-		UIIcon debug;
-		UIIcon materials;
-		UIIcon postProcessing;
-	} uiIcons;
-
 	struct ThemeSettings
 	{
 		struct FontRoleSettings
@@ -274,8 +260,8 @@ public:
 		};
 
 		float FontSize = ThemeManager::Constants::DEFAULT_FONT_SIZE;
-		std::string FontName = "Jost/Jost-Regular.ttf";         // Default font file name (legacy)
-		float GlobalScale = 0.f;  // exponential
+		std::string FontName = "Jost/Jost-Regular.ttf";  // Default font file name (legacy)
+		float GlobalScale = 0.f;                         // exponential
 		std::array<FontRoleSettings, static_cast<size_t>(FontRole::Count)> FontRoles = []() {
 			std::array<FontRoleSettings, static_cast<size_t>(FontRole::Count)> roles{};
 			auto setRole = [&roles](FontRole role, std::string family, std::string style, std::string file, float sizeScale) {
@@ -296,19 +282,17 @@ public:
 		}();
 
 		bool UseSimplePalette = false;      // DEPRECATED: No longer affects behavior. UI now shows both Simple and Advanced controls.
-		bool ShowActionIcons = true;        // whether to show action buttons as icons
-		bool UseMonochromeIcons = false;    // whether to use monochrome (white) action icons with text color tinting
-		bool UseMonochromeLogo = false;     // whether to use monochrome CS logo
-		bool ShowFooter = true;             // whether to show the footer with game version/GPU info
-		bool CenterHeader = false;          // whether to center the header title and logo
+		bool ShowFooter = true;             // whether to show the status bar at the bottom of the window
 		float TooltipHoverDelay = 0.5f;     // tooltip hover delay in seconds
 		bool BackgroundBlurEnabled = true;  // enable background blur effect
-		bool UseCustomCursor = false;     // use theme cursor images instead of default ImGui cursors
+		bool MenuFadeEnabled = true;        // fade the menu and its blur in and out when it is toggled
+		bool UseCustomCursor = true;        // use theme cursor images instead of default ImGui cursors (each bundled theme ships a set)
 		struct CursorImageSettings
 		{
 			std::string File;
 			float HotspotX = 0.0f;
 			float HotspotY = 0.0f;
+			std::string SourceTheme;  // theme whose folder supplies the image when this theme's own folder lacks it; set by Save As New Theme
 		};
 		struct CursorSettings
 		{
@@ -326,24 +310,25 @@ public:
 			float ThumbHovered = 0.75f;  // Thumb when hovered
 			float ThumbActive = 0.9f;    // Thumb when being dragged
 		} ScrollbarOpacity;
+		Util::Surface::Settings Surfaces;  // per-role look of the menu's flat surfaces (Home cards, toasts, palette, nav)
 		struct PaletteColors
 		{
-			ImVec4 Background{ 0.10f, 0.10f, 0.10f, 0.80f };
-			ImVec4 Text{ 1.0f, 1.0f, 1.0f, 1.0f };
+			ImVec4 Background{ 0.04f, 0.04f, 0.05f, 0.88f };
+			ImVec4 Text{ 0.92f, 0.92f, 0.94f, 1.0f };
 			// Separated border controls for better theming granularity
-			ImVec4 WindowBorder{ 0.5f, 0.5f, 0.5f, 0.8f };  // Outer window borders
-			ImVec4 FrameBorder{ 0.4f, 0.4f, 0.4f, 0.7f };   // Button, slider, input field borders
-			ImVec4 Separator{ 0.5f, 0.5f, 0.5f, 0.6f };     // Internal separators and dividers
-			ImVec4 ResizeGrip{ 0.6f, 0.6f, 0.6f, 0.8f };    // Window resize grips
+			ImVec4 WindowBorder{ 0.0f, 0.0f, 0.0f, 1.0f };   // Outer window borders
+			ImVec4 FrameBorder{ 0.13f, 0.13f, 0.15f, 0.9f };  // Button, slider, input field borders
+			ImVec4 Separator{ 0.0f, 0.0f, 0.0f, 0.9f };       // Internal separators and dividers
+			ImVec4 ResizeGrip{ 0.35f, 0.35f, 0.38f, 0.8f };   // Window resize grips
 		} Palette;
 		struct StatusPaletteColors
 		{
 			ImVec4 Disable{ 0.5f, 0.5f, 0.5f, 1.0f };
 			ImVec4 Error{ 1.0f, 0.4f, 0.4f, 1.0f };
 			ImVec4 Warning{ 1.0f, 0.6f, 0.2f, 1.0f };
-			ImVec4 RestartNeeded{ 0.4f, 1.0f, 0.4f, 1.0f };
+			ImVec4 RestartNeeded{ 0.45f, 0.78f, 0.48f, 1.0f };
 			ImVec4 CurrentHotkey{ 1.0f, 1.0f, 0.0f, 1.0f };
-			ImVec4 SuccessColor{ 0.0f, 1.0f, 0.0f, 1.0f };
+			ImVec4 SuccessColor{ 0.32f, 0.68f, 0.42f, 1.0f };
 			ImVec4 InfoColor{ 0.2f, 0.6f, 1.0f, 1.0f };
 		} StatusPalette;
 		struct FeatureHeadingColors
@@ -379,68 +364,68 @@ public:
 		// 7 new slots were inserted in the middle of the 1.90 enum; all subsequent
 		// indices shifted — corrected here to prevent colour mismatches.
 		std::array<ImVec4, ImGuiCol_COUNT> FullPalette = {
-			ImVec4(0.9f, 0.9f, 0.9f, 0.9f),      // [0]  Text
-			ImVec4(0.6f, 0.6f, 0.6f, 1.0f),      // [1]  TextDisabled
-			ImVec4(0.1f, 0.1f, 0.15f, 1.0f),     // [2]  WindowBg
+			ImVec4(0.92f, 0.92f, 0.94f, 1.0f),   // [0]  Text
+			ImVec4(0.50f, 0.50f, 0.54f, 1.0f),   // [1]  TextDisabled
+			ImVec4(0.04f, 0.04f, 0.05f, 0.88f),  // [2]  WindowBg
 			ImVec4(0.0f, 0.0f, 0.0f, 0.0f),      // [3]  ChildBg
-			ImVec4(0.05f, 0.05f, 0.1f, 0.85f),   // [4]  PopupBg
-			ImVec4(0.7f, 0.7f, 0.7f, 0.65f),     // [5]  Border
+			ImVec4(0.03f, 0.03f, 0.04f, 0.97f),  // [4]  PopupBg
+			ImVec4(0.0f, 0.0f, 0.0f, 1.0f),      // [5]  Border
 			ImVec4(0.0f, 0.0f, 0.0f, 0.0f),      // [6]  BorderShadow
-			ImVec4(0.0f, 0.0f, 0.0f, 1.0f),      // [7]  FrameBg
-			ImVec4(0.9f, 0.8f, 0.8f, 0.4f),      // [8]  FrameBgHovered
-			ImVec4(0.9f, 0.65f, 0.65f, 0.45f),   // [9]  FrameBgActive
-			ImVec4(0.0f, 0.0f, 0.0f, 0.83f),     // [10] TitleBg
-			ImVec4(0.0f, 0.0f, 0.0f, 0.87f),     // [11] TitleBgActive
-			ImVec4(0.4f, 0.4f, 0.8f, 0.2f),      // [12] TitleBgCollapsed
-			ImVec4(0.01f, 0.01f, 0.02f, 0.8f),   // [13] MenuBarBg
-			ImVec4(0.2f, 0.25f, 0.3f, 0.6f),     // [14] ScrollbarBg
-			ImVec4(0.55f, 0.53f, 0.55f, 0.51f),  // [15] ScrollbarGrab
-			ImVec4(0.56f, 0.56f, 0.56f, 1.0f),   // [16] ScrollbarGrabHovered
-			ImVec4(0.56f, 0.56f, 0.56f, 0.91f),  // [17] ScrollbarGrabActive
-			ImVec4(0.9f, 0.9f, 0.9f, 0.83f),     // [18] CheckMark
-			ImVec4(0.7f, 0.7f, 0.7f, 0.62f),     // [19] SliderGrab
-			ImVec4(0.3f, 0.3f, 0.3f, 0.84f),     // [20] SliderGrabActive
-			ImVec4(0.48f, 0.72f, 0.89f, 0.49f),  // [21] Button
-			ImVec4(0.5f, 0.69f, 0.99f, 0.68f),   // [22] ButtonHovered
-			ImVec4(0.8f, 0.5f, 0.5f, 1.0f),      // [23] ButtonActive
-			ImVec4(0.3f, 0.69f, 1.0f, 0.53f),    // [24] Header
-			ImVec4(0.44f, 0.61f, 0.86f, 1.0f),   // [25] HeaderHovered
-			ImVec4(0.38f, 0.62f, 0.83f, 1.0f),   // [26] HeaderActive
-			ImVec4(0.5f, 0.5f, 0.5f, 1.0f),      // [27] Separator
-			ImVec4(0.7f, 0.6f, 0.6f, 1.0f),      // [28] SeparatorHovered
-			ImVec4(0.9f, 0.7f, 0.7f, 1.0f),      // [29] SeparatorActive
-			ImVec4(1.0f, 1.0f, 1.0f, 0.85f),     // [30] ResizeGrip
-			ImVec4(1.0f, 1.0f, 1.0f, 0.6f),      // [31] ResizeGripHovered
-			ImVec4(1.0f, 1.0f, 1.0f, 0.9f),      // [32] ResizeGripActive
-			ImVec4(0.9f, 0.9f, 0.9f, 1.0f),      // [33] InputTextCursor        (new in 1.92)
-			ImVec4(0.0f, 0.46f, 1.0f, 0.8f),     // [34] TabHovered
-			ImVec4(0.4f, 0.52f, 0.67f, 0.84f),   // [35] Tab
-			ImVec4(0.2f, 0.41f, 0.68f, 1.0f),    // [36] TabSelected
-			ImVec4(0.38f, 0.62f, 0.83f, 1.0f),   // [37] TabSelectedOverline     (new in 1.91)
-			ImVec4(0.07f, 0.1f, 0.15f, 0.97f),   // [38] TabDimmed
-			ImVec4(0.13f, 0.26f, 0.42f, 1.0f),   // [39] TabDimmedSelected
+			ImVec4(0.13f, 0.13f, 0.15f, 0.90f),  // [7]  FrameBg
+			ImVec4(0.20f, 0.20f, 0.23f, 0.95f),  // [8]  FrameBgHovered
+			ImVec4(0.26f, 0.26f, 0.30f, 1.0f),   // [9]  FrameBgActive
+			ImVec4(0.02f, 0.02f, 0.03f, 0.95f),  // [10] TitleBg
+			ImVec4(0.02f, 0.02f, 0.03f, 0.98f),  // [11] TitleBgActive
+			ImVec4(0.02f, 0.02f, 0.03f, 0.70f),  // [12] TitleBgCollapsed
+			ImVec4(0.06f, 0.06f, 0.07f, 0.95f),  // [13] MenuBarBg
+			ImVec4(0.0f, 0.0f, 0.0f, 0.0f),      // [14] ScrollbarBg
+			ImVec4(0.28f, 0.28f, 0.32f, 0.60f),  // [15] ScrollbarGrab
+			ImVec4(0.38f, 0.38f, 0.43f, 0.80f),  // [16] ScrollbarGrabHovered
+			ImVec4(0.48f, 0.48f, 0.54f, 0.95f),  // [17] ScrollbarGrabActive
+			ImVec4(0.92f, 0.92f, 0.94f, 1.0f),   // [18] CheckMark
+			ImVec4(0.45f, 0.45f, 0.50f, 1.0f),   // [19] SliderGrab
+			ImVec4(0.62f, 0.62f, 0.68f, 1.0f),   // [20] SliderGrabActive
+			ImVec4(0.16f, 0.16f, 0.19f, 0.95f),  // [21] Button
+			ImVec4(0.24f, 0.24f, 0.28f, 1.0f),   // [22] ButtonHovered
+			ImVec4(0.32f, 0.32f, 0.37f, 1.0f),   // [23] ButtonActive
+			ImVec4(0.18f, 0.18f, 0.21f, 0.90f),  // [24] Header
+			ImVec4(0.26f, 0.26f, 0.30f, 0.95f),  // [25] HeaderHovered
+			ImVec4(0.33f, 0.33f, 0.38f, 1.0f),   // [26] HeaderActive
+			ImVec4(0.0f, 0.0f, 0.0f, 0.90f),     // [27] Separator
+			ImVec4(0.40f, 0.40f, 0.45f, 0.90f),  // [28] SeparatorHovered
+			ImVec4(0.55f, 0.55f, 0.60f, 1.0f),   // [29] SeparatorActive
+			ImVec4(0.35f, 0.35f, 0.38f, 0.80f),  // [30] ResizeGrip
+			ImVec4(0.50f, 0.50f, 0.54f, 0.90f),  // [31] ResizeGripHovered
+			ImVec4(0.65f, 0.65f, 0.70f, 1.0f),   // [32] ResizeGripActive
+			ImVec4(0.92f, 0.92f, 0.94f, 1.0f),   // [33] InputTextCursor        (new in 1.92)
+			ImVec4(0.26f, 0.26f, 0.30f, 1.0f),   // [34] TabHovered
+			ImVec4(0.09f, 0.09f, 0.11f, 0.95f),  // [35] Tab
+			ImVec4(0.18f, 0.18f, 0.21f, 1.0f),   // [36] TabSelected
+			ImVec4(0.75f, 0.75f, 0.80f, 1.0f),   // [37] TabSelectedOverline     (new in 1.91)
+			ImVec4(0.06f, 0.06f, 0.07f, 0.95f),  // [38] TabDimmed
+			ImVec4(0.13f, 0.13f, 0.15f, 1.0f),   // [39] TabDimmedSelected
 			ImVec4(0.5f, 0.5f, 0.5f, 0.0f),      // [40] TabDimmedSelectedOverline (new in 1.91)
-			ImVec4(0.7f, 0.6f, 0.6f, 0.5f),      // [41] DockingPreview
+			ImVec4(0.45f, 0.45f, 0.50f, 0.50f),  // [41] DockingPreview
 			ImVec4(0.0f, 0.0f, 0.0f, 0.0f),      // [42] DockingEmptyBg
-			ImVec4(1.0f, 1.0f, 1.0f, 1.0f),      // [43] PlotLines
-			ImVec4(0.0f, 0.87f, 1.0f, 1.0f),     // [44] PlotLinesHovered
-			ImVec4(0.22f, 0.26f, 0.7f, 1.0f),    // [45] PlotHistogram
-			ImVec4(0.8f, 0.26f, 0.26f, 1.0f),    // [46] PlotHistogramHovered
-			ImVec4(0.48f, 0.72f, 0.89f, 0.49f),  // [47] TableHeaderBg
-			ImVec4(0.3f, 0.3f, 0.35f, 1.0f),     // [48] TableBorderStrong
-			ImVec4(0.23f, 0.23f, 0.25f, 1.0f),   // [49] TableBorderLight
+			ImVec4(0.85f, 0.85f, 0.88f, 1.0f),   // [43] PlotLines
+			ImVec4(1.0f, 1.0f, 1.0f, 1.0f),      // [44] PlotLinesHovered
+			ImVec4(0.60f, 0.60f, 0.65f, 1.0f),   // [45] PlotHistogram
+			ImVec4(0.85f, 0.85f, 0.90f, 1.0f),   // [46] PlotHistogramHovered
+			ImVec4(0.10f, 0.10f, 0.12f, 1.0f),   // [47] TableHeaderBg
+			ImVec4(0.0f, 0.0f, 0.0f, 1.0f),      // [48] TableBorderStrong
+			ImVec4(0.0f, 0.0f, 0.0f, 0.60f),     // [49] TableBorderLight
 			ImVec4(0.0f, 0.0f, 0.0f, 0.0f),      // [50] TableRowBg              (transparent)
-			ImVec4(1.0f, 1.0f, 1.0f, 0.06f),     // [51] TableRowBgAlt           (subtle tint)
-			ImVec4(0.38f, 0.62f, 0.83f, 1.0f),   // [52] TextLink                (new in 1.92)
-			ImVec4(0.0f, 0.0f, 1.0f, 0.35f),     // [53] TextSelectedBg
-			ImVec4(0.7f, 0.7f, 0.7f, 0.65f),     // [54] TreeLines               (new in 1.92)
-			ImVec4(0.8f, 0.5f, 0.5f, 1.0f),      // [55] DragDropTarget
+			ImVec4(1.0f, 1.0f, 1.0f, 0.04f),     // [51] TableRowBgAlt           (subtle tint)
+			ImVec4(0.75f, 0.75f, 0.80f, 1.0f),   // [52] TextLink                (new in 1.92)
+			ImVec4(0.40f, 0.40f, 0.45f, 0.45f),  // [53] TextSelectedBg
+			ImVec4(0.35f, 0.35f, 0.38f, 0.60f),  // [54] TreeLines               (new in 1.92)
+			ImVec4(0.90f, 0.90f, 0.95f, 0.90f),  // [55] DragDropTarget
 			ImVec4(0.0f, 0.0f, 0.0f, 0.0f),      // [56] DragDropTargetBg        (new in 1.92)
 			ImVec4(1.0f, 1.0f, 1.0f, 1.0f),      // [57] UnsavedMarker           (new in 1.92)
-			ImVec4(0.44f, 0.61f, 0.86f, 1.0f),   // [58] NavCursor
-			ImVec4(0.3f, 0.3f, 0.3f, 0.56f),     // [59] NavWindowingHighlight
-			ImVec4(0.2f, 0.2f, 0.2f, 0.35f),     // [60] NavWindowingDimBg
-			ImVec4(0.2f, 0.2f, 0.2f, 0.35f),     // [61] ModalWindowDimBg
+			ImVec4(0.55f, 0.55f, 0.60f, 1.0f),   // [58] NavCursor
+			ImVec4(0.40f, 0.40f, 0.40f, 0.60f),  // [59] NavWindowingHighlight
+			ImVec4(0.0f, 0.0f, 0.0f, 0.45f),     // [60] NavWindowingDimBg
+			ImVec4(0.0f, 0.0f, 0.0f, 0.55f),     // [61] ModalWindowDimBg
 		};
 	};
 
@@ -451,35 +436,70 @@ public:
 	static void PaletteToJson(json& themeJson, const std::array<ImVec4, ImGuiCol_COUNT>& palette);
 	/** @brief Deserializes palette from named color map or legacy positional array */
 	static void PaletteFromJson(const json& themeJson, std::array<ImVec4, ImGuiCol_COUNT>& palette);
+	/**
+	 * @brief Reads a theme file's "Theme" object into theme settings, palette included, without applying it. Also
+	 * migrates old font and cursor settings and replaces a missing Body font with the default.
+	 * @throws nlohmann::json::exception when the object does not fit.
+	 */
+	static void ThemeFromJson(const json& themeJson, ThemeSettings& theme);
+	/** @brief Writes theme settings as a theme file's "Theme" object. */
+	static json ThemeToJson(const ThemeSettings& theme);
 
 	/** @brief Serializes cursor settings to JSON using named cursor type keys */
 	static void CursorToJson(json& cursorJson, const ThemeSettings::CursorSettings& cursorSettings);
 	/** @brief Deserializes cursor settings from named-key or legacy sparse-array format */
 	static void CursorFromJson(const json& cursorJson, ThemeSettings::CursorSettings& cursor);
 
+	/** @brief Order of the feature list in the left menu column. */
+	enum class FeatureSortMode : std::uint8_t
+	{
+		Category = 0,  // Grouped under collapsible category headers
+		Alphabetical   // Flat A-Z list
+	};
+
 	struct Settings
 	{
 		std::vector<InputCombo> ToggleKey = { InputCombo::Keyboard(VK_END) };
 		std::vector<InputCombo> SkipCompilationKey = { InputCombo::Keyboard(VK_ESCAPE) };
-		std::vector<InputCombo> EffectToggleKey = { InputCombo::Keyboard(VK_MULTIPLY) };    // toggle all effects
-		std::vector<InputCombo> OverlayToggleKey = { InputCombo::Keyboard(VK_F10) };        // Global overlay toggle key for all overlays
-		std::vector<InputCombo> ShaderBlockPrevKey = { InputCombo::Keyboard(VK_PRIOR) };    // Debug: cycle backward through shaders (PageUp)
-		std::vector<InputCombo> ShaderBlockNextKey = { InputCombo::Keyboard(VK_NEXT) };     // Debug: cycle forward through shaders (PageDown)
-		std::vector<InputCombo> CSEditorToggleKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_END) };  // CS Editor toggle key
-		std::vector<InputCombo> ScreenshotKey = { InputCombo::Keyboard(VK_SNAPSHOT) };                                    // Screenshot capture key
+		std::vector<InputCombo> EffectToggleKey = { InputCombo::Keyboard(VK_MULTIPLY) };                                     // toggle all effects
+		std::vector<InputCombo> OverlayToggleKey = { InputCombo::Keyboard(VK_F10) };                                         // Global overlay toggle key for all overlays
+		std::vector<InputCombo> ShaderBlockPrevKey = { InputCombo::Keyboard(VK_PRIOR) };                                     // Debug: cycle backward through shaders (PageUp)
+		std::vector<InputCombo> ShaderBlockNextKey = { InputCombo::Keyboard(VK_NEXT) };                                      // Debug: cycle forward through shaders (PageDown)
+		std::vector<InputCombo> CSEditorToggleKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_END) };        // CS Editor toggle key
+		std::vector<InputCombo> ScreenshotKey = { InputCombo::Keyboard(VK_SNAPSHOT) };                                       // Screenshot capture key
 		std::vector<InputCombo> Effects11ToggleKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_MULTIPLY) };  // Effects 11 toggle key
-		bool EnableShaderBlocking = false;                                                  // Enable shader blocking hotkeys for debugging
-		bool FirstTimeSetupCompleted = false;                                               // Track if first-time setup has been completed
-		bool SkipClearCacheConfirmation = false;                                            // Skip confirmation dialog when clearing shader cache
-		bool AutoHideFeatureList = false;                                                   // Auto-hide left feature list panel, show on hover
-		bool SkipConstraintWarning = false;                                                 // Skip popup when a setting change creates new constraints
-		bool RequireShiftToDock = true;                                                     // Require holding Shift to dock windows
-		bool UseResolutionFont = true;                                                      // When true, runtime font size scales with screen resolution; when persisted to theme files, FontSize is zeroed for backward compatibility
+		std::vector<InputCombo> Effects11EditorKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_RETURN) };    // Effects 11 editor key
+		std::vector<InputCombo> NeuralRenderingToggleKey = { InputCombo::Keyboard(VK_F6) };
+		std::vector<InputCombo> NeuralRenderingCompareKey = {};
+		std::vector<InputCombo> NeuralRenderingScaleUpKey = {};
+		std::vector<InputCombo> NeuralRenderingScaleDownKey = {};
+		bool EnableShaderBlocking = false;                                                                                   // Enable shader blocking hotkeys for debugging
+		bool FirstTimeSetupCompleted = false;                                                                                // Track if first-time setup has been completed
+		bool SkipClearCacheConfirmation = false;                                                                             // Skip confirmation dialog when clearing shader cache
+		bool ShowPerformanceOverlay = false;                                                                                 // Performance overlay window shown
+		bool AutoHideFeatureList = false;                                                                                    // Auto-hide left feature list panel, show on hover
+		float AnimationSpeed = 1.0f;                                                                                         // Menu animation speed multiplier (Util::Anim::Speed clamps it to the supported range)
+		bool ReduceUIAnimations = false;                                                                                     // Snap menu animations (hover fades, slides, expanding search) instead of easing
+		std::uint32_t FeatureListFilter = 0;                                                                                 // Feature list filters (FeatureListFilter bits); read in Load, unknown bits dropped
+		FeatureSortMode FeatureListSort = FeatureSortMode::Category;                                                         // Feature list order in the left menu column
+		bool SkipConstraintWarning = false;                                                                                  // Skip popup when a setting change creates new constraints
+		bool RequireShiftToDock = true;                                                                                      // Require holding Shift to dock windows
+		bool UseResolutionFont = true;                                                                                       // When true, runtime font size scales with screen resolution; when persisted to theme files, FontSize is zeroed for backward compatibility
 		ThemeSettings Theme;
-		std::string SelectedThemePreset = "";  // Currently selected theme preset (empty = custom/user theme)
+		std::string SelectedThemePreset = "";     // Currently selected theme preset (empty = custom/user theme)
+		std::string LastSettingsSection;       // Settings section the Go To index asks for (SettingsSectionIds)
 	};
 	/** @brief Gets the current theme settings */
 	const ThemeSettings& GetTheme() const { return settings.Theme; }
+
+	/** @brief Feature title scale from the theme, defaulted when malformed and clamped to the UI slider range. */
+	float GetFeatureTitleScale() const
+	{
+		float scale = settings.Theme.FeatureHeading.FeatureTitleScale;
+		if (!std::isfinite(scale))
+			scale = ThemeManager::Constants::DEFAULT_FEATURE_TITLE_SCALE;
+		return std::clamp(scale, ThemeManager::Constants::SETTINGS_TITLE_SCALE_MIN, ThemeManager::Constants::SETTINGS_TITLE_SCALE_MAX);
+	}
 	/** @brief Gets the mutable menu settings */
 	Settings& GetSettings() { return settings; }
 	/** @brief Gets the menu settings */
@@ -491,13 +511,40 @@ public:
 	/** @brief Gets the font role settings for the given role */
 	const ThemeSettings::FontRoleSettings& GetFontRoleSettings(FontRole role) const { return settings.Theme.FontRoles[static_cast<size_t>(role)]; }
 	/** @brief Gets the loaded ImFont pointer for the given role */
-	ImFont* GetFont(FontRole role) const { return loadedFontRoles[static_cast<size_t>(role)]; }
+	ImFont* GetFont(FontRole role) const { return MenuFonts::GetAtlasState().GetFont(static_cast<size_t>(role)); }
 
-	/** @brief Queues a feature to be selected in the left panel on the next frame */
+	/** @brief Queues a feature to be selected in the left panel on the next frame.
+	 *  @param featureName Feature short name, or a built-in page ID from MenuPageIds (FeatureListRenderer.h) such as
+	 *  "Presets". A page's display name still works as a fallback. */
 	void SelectFeatureMenu(const std::string& featureName);
-	static std::unordered_map<std::string, int> categoryCounts;  // Number of features in each feature category
 
-	bool overlayVisible = false;
+	bool HasUnsavedChanges() const;
+	void MarkUnsavedChanges() { unsavedChanges = true; }
+	void ClearUnsavedChanges() { unsavedResetPending.store(true, std::memory_order_relaxed); }
+	void IgnoreSettingEditsThisFrame() { ignoreEditsThisFrame = true; }
+	bool AreSettingEditsIgnored() const { return ignoreEditsThisFrame; }
+	void BeginFeatureEditTracking(Feature* feature);
+	void EndFeatureEditTracking(Feature* feature, bool edited);
+	void SaveSettings();
+
+	bool IsFeaturePinned(const std::string& shortName) const;
+	void SetFeaturePinned(const std::string& shortName, bool pinned);
+	const std::vector<std::string>& GetPinnedFeatures() const { return pinnedFeatures; }
+
+	/** @brief Expands or collapses one feature list section (a category key, or the Pinned / No Settings section)
+	 *  and queues the layout save, so collapsed sections stay collapsed across sessions. */
+	void SetFeatureSectionExpanded(const std::string& section, bool expanded);
+	/** @brief Expands or collapses every feature list section seen so far and queues the layout save. */
+	void SetAllFeatureSectionsExpanded(bool expanded);
+
+	bool IsSidePanelLayout() const { return sidePanelLayout; }
+	void SetSidePanelLayout(bool enabled);
+
+	/** @brief Marks a feature's settings as edited from outside its page, so the unsaved check re-diffs it. */
+	void MarkFeatureEdited(Feature* feature);
+
+	/** @brief The menu's keyboard shortcut table; empty until the first frame is drawn. */
+	const std::vector<MenuShortcuts::Shortcut>& GetShortcuts() const { return shortcuts; }
 
 public:
 	// Move KeyEvent struct here
@@ -546,8 +593,6 @@ public:
 		[[nodiscard]] constexpr bool IsPressed() const noexcept { return value > 0.0F; }
 		[[nodiscard]] constexpr bool IsRepeating() const noexcept { return heldDownSecs > 0.0F; }
 		[[nodiscard]] constexpr bool IsDown() const noexcept { return IsPressed() && (heldDownSecs == 0.0F); }
-		[[nodiscard]] constexpr bool IsHeld() const noexcept { return IsPressed() && IsRepeating(); }
-		[[nodiscard]] constexpr bool IsUp() const noexcept { return (value == 0.0F) && IsRepeating(); }
 	};
 
 private:
@@ -557,24 +602,88 @@ private:
 
 	// Menu navigation
 	std::string pendingFeatureSelection;  // Feature to select on next frame
+	std::vector<std::string> pinnedFeatures;
+	std::map<std::string, bool> featureSectionExpansion;
+	bool sidePanelLayout = false;
+	bool layoutChangeRequested = false;
+	bool unsavedChanges = false;
+	bool ignoreEditsThisFrame = false;
+	uint64_t settingsGeneration = 1;
+	struct FeatureBaseline
+	{
+		uint64_t generation = 0;
+		json state;
+	};
+	std::unordered_map<std::string, FeatureBaseline> featureBaselines;
+	std::unordered_set<std::string> unsavedFeatures;
+	std::string pendingDiffFeature;
+	std::atomic<bool> unsavedResetPending = false;
+	bool suppressNextEscape = false;
+	bool popupOpenLastFrame = false;
+	int pendingFeatureStep = 0;           // Ctrl+PgUp / Ctrl+PgDn request, applied by the feature list this frame
+	Feature* shownFeature = nullptr;      // Feature whose page the right column drew; read by shortcuts the frame after
+
+	// Keyboard shortcuts, built on the first DrawSettings and dispatched once per frame
+	std::vector<MenuShortcuts::Shortcut> shortcuts;
+
+	// Undo / redo of feature settings edited in this menu; a separate history from the CS Editor's
+	enum class UndoRequest : std::uint8_t
+	{
+		None,
+		Undo,
+		Redo
+	};
+	UndoHistory undoHistory;
+	UndoRequest pendingUndo = UndoRequest::None;  // Set by Ctrl+Z / Ctrl+Y, applied at the start of the next DrawSettings
 
 	// Input event handling
 	std::vector<KeyEvent> _keyEventQueue;
 	mutable std::shared_mutex _inputEventMutex;
 	std::atomic<int64_t> _directInputWheelDelta = 0;
 
-	// Keys whose key-down already fired a combo hotkey. Their matching key-up is
-	// suppressed so a shared single-key binding (e.g. End) doesn't also fire once
-	// the modifier is released first.
-	std::unordered_set<uint32_t> _comboFiredKeys;
+	// Keys whose key-down was consumed (a combo hotkey fired, or the setup's open popup owned it).
+	// Their matching key-up skips single-key hotkeys, e.g. End after releasing a combo's modifier first.
+	std::unordered_set<uint32_t> _consumedPressKeys;
+
+	enum class ToggleKeyRebind
+	{
+		kOff,
+		kStarting,
+		kWaitingForPress,
+		kKeyPressed,
+		kCancelling,
+	};
+	std::atomic<ToggleKeyRebind> toggleKeyRebind = ToggleKeyRebind::kOff;
+	std::atomic<bool> openRequested = false;
+	// Escape closes the menu or editor on key-up in ProcessInputEventQueue, which runs before
+	// ImGui::NewFrame. The key-down reached ImGui through an earlier frame's queue, so widgets see
+	// IsKeyPressed(Escape) and call ConsumeEscape() at least one frame before the release is
+	// handled; the claim waits here until that release reads it with TakeConsumedEscape().
+	bool escapeConsumed = false;
+
+	// Settings page: Disable at Boot list filter
+	std::string disableAtBootSearch;
+	bool disableAtBootDisabledOnly = false;
+
+	// Skyrim AFK vanity camera: delayed spin while idle. Held off while any CS UI is open.
+	bool vanityCameraDisabled = false;
+	float savedVanityCameraDelay = 180.0f;
+
+	/// Changed only through Open() and Close(), so a close always saves.
+	bool open = false;
 
 	Menu() = default;
 
 	void DrawGeneralSettings();
 	void DrawAdvancedSettings();
 	void DrawDisableAtBootSettings();
-	void DrawFooter();
-	void BuildCategoryCounts();
+	void ApplyWindowLayout();
+	/** @brief Applies a queued undo or redo before anything draws, and reports it with a toast. */
+	void ApplyPendingUndo();
+	/** @brief Binds the shortcut table's actions to this menu's state. */
+	MenuShortcuts::Actions MakeShortcutActions();
+	/** @brief Runs pressed shortcuts unless typing, capturing a hotkey, a modal or the CS Editor should have the keys. */
+	void DispatchShortcuts();
 
 	void addToEventQueue(KeyEvent e);
 	void ProcessInputEventQueue();

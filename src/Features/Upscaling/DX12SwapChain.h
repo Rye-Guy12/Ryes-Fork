@@ -8,13 +8,14 @@
 
 #include <d3d11_4.h>
 #include <d3d12.h>
+#include <string>
 
 #include <directx/d3dx12.h>
 
 class WrappedResource
 {
 public:
-	WrappedResource(D3D11_TEXTURE2D_DESC a_texDesc, ID3D11Device5* a_d3d11Device, ID3D12Device* a_d3d12Device);
+	WrappedResource(D3D11_TEXTURE2D_DESC a_texDesc, ID3D11Device5* a_d3d11Device, ID3D12Device* a_d3d12Device, const std::string& a_name = {});
 	~WrappedResource();
 
 	ID3D11Texture2D* resource11 = nullptr;
@@ -72,6 +73,8 @@ public:
 
 	WrappedResource* swapChainBufferWrapped;
 	WrappedResource* uiBufferWrapped;
+	/** @brief The last real Present showed the loading screen without a world frame; the next world frame may still hold the departing cell. */
+	bool lastPresentWasLoadingScreen = false;
 
 	// D3D12 interop resources for frame generation
 	WrappedResource* depthBufferShared12 = nullptr;
@@ -83,12 +86,14 @@ public:
 	winrt::com_ptr<ID3D11Fence> d3d11Fence;
 	winrt::com_ptr<ID3D12Fence> d3d12Fence;
 
+	winrt::com_ptr<IDXGIDecodeSwapChain> frameEndSwapChain;
+
 	winrt::com_ptr<ID3D12Resource> swapChainBuffers[2];
 
 	UINT frameIndex = 0;
 	UINT64 fenceValue = 0;
 
-	UINT64 frameFenceValues[2] = {0, 0};
+	UINT64 frameFenceValues[2] = { 0, 0 };
 
 	LARGE_INTEGER qpf;
 
@@ -96,13 +101,17 @@ public:
 
 	DXGISwapChainProxy* swapChainProxy = nullptr;
 
-	// Returns the current frame time (in seconds) for accurate FPS calculation when frame generation is active
-	float GetFrameTime() const;
-
 	void CreateD3D12Device(IDXGIAdapter* a_adapter);
 	void CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc);
 
 	void CreateInterop();
+	/**
+	 * @brief Creates the hidden D3D11 swap chain that Present() presents once per frame on NVIDIA GPUs.
+	 * NVIDIA's D3D11 driver frees old Map(WRITE_DISCARD) copies as the device presents. Without that they can fill its pool
+	 * after a load, and Maps that need another copy wait for the GPU.
+	 * It is a video (decode) swap chain because RTSS hooks IDXGISwapChain::Present but not PresentBuffer.
+	 */
+	void CreateFrameEndSwapChain();
 	void RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc);
 
 	DXGISwapChainProxy* GetSwapChainProxy();

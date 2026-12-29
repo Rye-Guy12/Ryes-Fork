@@ -1,5 +1,9 @@
 #include "ScreenSpaceShadows.h"
 
+#include <DirectXTex.h>
+
+#include "Features/LightLimitFix.h"
+#include "Features/ReverseZ.h"
 #include "Features/TerrainBlending.h"
 #include "I18n/I18n.h"
 #include "State.h"
@@ -20,48 +24,266 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	SampleCount,
 	SurfaceThickness,
 	BilinearThreshold,
-	ShadowContrast)
+	ShadowContrast,
+	MaxRayLength,
+	FilterShadowMask,
+	Denoise)
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	ScreenSpaceShadows::LocalContactSettings,
+	LocalContactEnable,
+	LocalContactStrength)
 
 void ScreenSpaceShadows::DrawSettings()
 {
-	if (ImGui::TreeNodeEx(T(TKEY("general"), "General"), ImGuiTreeNodeFlags_DefaultOpen)) {
-		ImGui::Checkbox(T(TKEY("enable"), "Enable"), (bool*)&bendSettings.Enable);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("enable_tooltip"), "Enable screen-space contact shadows from the sun/moon direction."));
+	ImGui::Checkbox(T(TKEY("enable"), "Enable"), (bool*)&bendSettings.Enable);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("enable_tooltip"), "Enable screen-space contact shadows from the sun/moon direction."));
 
-		ImGui::SliderInt(T(TKEY("sample_count"), "Sample Count Multiplier"), (int*)&bendSettings.SampleCount, 1, 4);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("sample_count_tooltip"), "Multiplier for shadow ray sample count. Higher values increase shadow reach at the cost of performance. Adapts to render resolution."));
+	ImGui::SliderInt(T(TKEY("sample_count"), "Sample Count Multiplier"), (int*)&bendSettings.SampleCount, 1, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("sample_count_tooltip"), "Multiplier for shadow ray sample count. Higher values increase shadow reach at the cost of performance. Adapts to render resolution."));
 
-		ImGui::SliderFloat(T(TKEY("surface_thickness"), "Surface Thickness"), &bendSettings.SurfaceThickness, 0.005f, 0.05f);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("surface_thickness_tooltip"), "Assumed thickness of surfaces for shadow detection. Lower values produce thinner, more precise shadows."));
+	ImGui::SliderFloat(T(TKEY("surface_thickness"), "Surface Thickness"), &bendSettings.SurfaceThickness, 0.005f, 0.05f);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("surface_thickness_tooltip"), "Assumed thickness of surfaces for shadow detection. Lower values produce thinner, more precise shadows."));
 
-		ImGui::SliderFloat(T(TKEY("bilinear_threshold"), "Bilinear Threshold"), &bendSettings.BilinearThreshold, 0.02f, 1.0f);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("bilinear_threshold_tooltip"), "Depth threshold for edge detection during bilinear interpolation. Higher values smooth more aggressively across edges."));
+	ImGui::SliderFloat(T(TKEY("bilinear_threshold"), "Bilinear Threshold"), &bendSettings.BilinearThreshold, 0.02f, 1.0f);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("bilinear_threshold_tooltip"), "Depth threshold for edge detection during bilinear interpolation. Higher values smooth more aggressively across edges."));
 
-		ImGui::SliderFloat(T(TKEY("shadow_contrast"), "Shadow Contrast"), &bendSettings.ShadowContrast, 0.0f, 4.0f);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("shadow_contrast_tooltip"), "Contrast boost for the shadow transition. Higher values produce harder shadow edges."));
+	ImGui::SliderFloat(T(TKEY("shadow_contrast"), "Shadow Contrast"), &bendSettings.ShadowContrast, 0.0f, 4.0f);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("shadow_contrast_tooltip"), "Contrast boost for the shadow transition. Higher values produce harder shadow edges."));
 
-		ImGui::Spacing();
-		ImGui::Spacing();
-		ImGui::TreePop();
+	ImGui::SliderFloat(T(TKEY("max_ray_length"), "Max Ray Length"), &bendSettings.MaxRayLength, 0.0f, 128.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("max_ray_length_tooltip"), "Maximum world-space length of a contact shadow ray. Keeps screen space shadows from duplicating the shadow map at a distance. 0 disables the cap."));
+
+	ImGui::Checkbox(T(TKEY("denoise"), "Denoise"), (bool*)&bendSettings.Denoise);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("denoise_tooltip"), "Depth-aware blur that removes the striping the ray march leaves on characters, hair and other thin occluders."));
+
+	ImGui::Checkbox(T(TKEY("filter_shadow_mask"), "Filter Shadow Mask"), (bool*)&bendSettings.FilterShadowMask);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("filter_shadow_mask_tooltip"), "Applies a depth-aware blur to the sun and light shadow mask, softening shadow map aliasing without bleeding across object edges."));
+
+	ImGui::SeparatorText(T(TKEY("local_contact_header"), "Local Light Contact Shadows"));
+	ImGui::Checkbox(T(TKEY("local_contact_enable"), "Enable Local Light Contact Shadows"), &localContact.LocalContactEnable);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("local_contact_enable_tooltip"), "Traces the depth buffer toward nearby lights to darken them with small contact detail. Needs Light Limit Fix. Costs GPU time."));
+	{
+		Util::DisableGuard disable(!localContact.LocalContactEnable);
+		ImGui::SliderFloat(T(TKEY("local_contact_strength"), "Strength"), &localContact.LocalContactStrength, 0.0f, 1.0f);
 	}
+	if (localContact.LocalContactEnable && globals::features::lightLimitFix.DrawsContactShadows())
+		Util::Text::Warning("%s", T(TKEY("local_contact_llf_active"), "Off while Light Limit Fix's own Contact Shadows are enabled."));
 }
 
 void ScreenSpaceShadows::InvalidateRaymarchShaders()
 {
-	if (raymarchCS) {
-		raymarchCS->Release();
-		raymarchCS = nullptr;
-	}
+	pendingRaymarchShaders.Cancel();
+	raymarchShaders.clear();
 }
 
 void ScreenSpaceShadows::ClearShaderCache()
 {
-	InvalidateRaymarchShaders();
+	raymarchInvalidateRequested = true;
+	auxShadersInvalidateRequested = true;
+	localContactInvalidateRequested = true;
+}
+
+void ScreenSpaceShadows::ReleaseAuxShadersIfRequested()
+{
+	if (!auxShadersInvalidateRequested.exchange(false))
+		return;
+	if (shadowMaskFilterCS) {
+		shadowMaskFilterCS->Release();
+		shadowMaskFilterCS = nullptr;
+	}
+	shadowMaskFilterCompileFailed = false;
+	for (auto*& shader : denoiseCS) {
+		if (shader) {
+			shader->Release();
+			shader = nullptr;
+		}
+	}
+	denoiseCompileFailed = false;
+}
+
+void ScreenSpaceShadows::OnShadowMaskRendered()
+{
+	shadowMaskFrame = globals::state->frameCount;
+}
+
+bool ScreenSpaceShadows::LocalContactShaderReady()
+{
+	if (localContactInvalidateRequested.exchange(false)) {
+		pendingLocalContactShader.Cancel();
+		localContactShader = nullptr;
+		localContactBlurShader = nullptr;
+		localContactFailureGeneration = UINT64_MAX;
+	}
+	pendingLocalContactShader.Publish();
+	if (pendingLocalContactShader.Pending())
+		return false;
+	if (localContactShader && localContactBlurShader)
+		return true;
+
+	// Nothing queued and a shader missing: first use, an invalidation, or a failed compile. Retry a failure only
+	// after the compile failure memo has been cleared (any shader or include edit); otherwise the pass stays off.
+	const auto failureGeneration = Util::GetShaderCompileFailureGeneration();
+	if (failureGeneration != localContactFailureGeneration) {
+		localContactFailureGeneration = failureGeneration;
+		Util::AsyncShaderSet::Defines defines;
+		// TERRAIN_BLENDING switches DepthTexture to R32_FLOAT, as in GetComputeRaymarch.
+		if (globals::features::terrainBlending.loaded)
+			defines.push_back({ "TERRAIN_BLENDING", "" });
+		auto blurDefines = defines;
+		blurDefines.push_back({ "BLUR", "" });
+		pendingLocalContactShader.Add(localContactShader, L"Data\\Shaders\\ScreenSpaceShadows\\LocalContactCS.hlsl", std::move(defines));
+		pendingLocalContactShader.Add(localContactBlurShader, L"Data\\Shaders\\ScreenSpaceShadows\\LocalContactCS.hlsl", std::move(blurDefines));
+	}
+	return false;
+}
+
+void ScreenSpaceShadows::GatherContactLights(LocalContactCB& a_data)
+{
+	static constexpr float kRange = 0.5f;  // Fraction of a light's radius its contact shadows reach.
+
+	const auto& llf = globals::features::lightLimitFix;
+	const auto* camera = RE::Main::WorldRootCamera();
+	RE::NiFrustumPlanes frustum{};
+	if (camera)
+		Util::ComputeFrustumPlanes(frustum, camera->GetRuntimeData2().viewFrustum, camera->world);
+
+	struct Candidate
+	{
+		const LightLimitFix::ContactLight* light;
+		float distance;
+	};
+	static std::vector<Candidate> candidates;
+	candidates.clear();
+	for (const auto& light : llf.contactLights)
+		candidates.push_back({ &light, light.position.Length() });
+
+	// With more lights than fit, fade the farthest ones out before they are dropped. Lights out of view count too, so
+	// that turning the camera does not change the fade.
+	float cutoff = FLT_MAX;
+	if (candidates.size() > MAX_CONTACT_LIGHTS) {
+		std::ranges::nth_element(candidates, candidates.begin() + MAX_CONTACT_LIGHTS, {}, &Candidate::distance);
+		cutoff = candidates[MAX_CONTACT_LIGHTS].distance;
+		candidates.resize(MAX_CONTACT_LIGHTS);
+	}
+	// Rays are dealt out in list order, and the engine reorders its lights. Their positions give an order that stays put.
+	std::ranges::sort(candidates, {}, [](const Candidate& candidate) {
+		const auto& position = candidate.light->position;
+		return std::tuple(position.x, position.y, position.z);
+	});
+	for (const auto& [light, distance] : candidates) {
+		const float range = kRange * light->radius;
+		const RE::NiPoint3 position = llf.eyePositionCached + RE::NiPoint3(light->position.x, light->position.y, light->position.z);
+		if (distance - range >= CONTACT_MAX_DISTANCE || (camera && !Util::IsSphereInFrustum(frustum, position, range)))
+			continue;
+		auto& entry = a_data.Lights[a_data.LightCount++];
+		entry.Position = light->position;
+		entry.InvRange = 1.0f / range;
+		entry.Intensity = light->intensity;
+		entry.Strength = std::clamp(4.0f * (1.0f - distance / cutoff), 0.0f, 1.0f);
+		// 24 units (a third of a metre) for a candle, 48 for a forge or larger. Longer rays cast furniture across the room, and
+		// those shadows vanish as soon as the object leaves the screen.
+		entry.Reach = std::clamp(light->radius * (24.0f / 256.0f), 24.0f, 48.0f);
+	}
+}
+
+bool ScreenSpaceShadows::DrawLocalContactShadows()
+{
+	ZoneScopedS(8);
+	TracyD3D11Zone(globals::state->tracyCtx, "SSS - Local Contact");
+
+	if (!LocalContactShaderReady() || !globals::features::lightLimitFix.loaded)
+		return false;
+
+	LocalContactCB data{};
+	GatherContactLights(data);
+	auto context = globals::d3d::context;
+	if (!data.LightCount) {
+		// Stays bound, so GetLocalContactFaceShadow does not switch off for the lights that are not traced.
+		static constexpr float kUnoccluded[4]{};
+		context->ClearUnorderedAccessViewFloat(localContactTexture->uav.get(), kUnoccluded);
+		return true;
+	}
+
+	const float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	const float2 renderSize = Util::ConvertToDynamic(screenSize);
+	const uint32_t sizeX = std::min(((uint32_t)renderSize.x + 1u) / 2u, localContactTexture->desc.Width);
+	const uint32_t sizeY = std::min(((uint32_t)renderSize.y + 1u) / 2u, localContactTexture->desc.Height);
+	data.FullSize[0] = screenSize.x;
+	data.FullSize[1] = screenSize.y;
+	data.OutputSize[0] = (float)sizeX;
+	data.OutputSize[1] = (float)sizeY;
+	data.Strength = localContact.LocalContactStrength;
+	localContactCB->Update(data);
+
+	globals::profiler->BeginPass("ScreenSpaceShadows::LocalContact");
+	if (globals::state->frameAnnotations)
+		globals::state->BeginPerfEvent("SSS - Local Contact");
+
+	ID3D11Buffer* frameBuffer = *globals::game::perFrame.get();
+	context->CSSetConstantBuffers(12, 1, &frameBuffer);
+	ID3D11Buffer* sharedBuffers[2]{ globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
+	context->CSSetConstantBuffers(5, 2, sharedBuffers);
+	auto* buffer = localContactCB->CB();
+	context->CSSetConstantBuffers(1, 1, &buffer);
+	auto* depthSRV = Util::GetCurrentSceneDepthSRV(false);
+	context->CSSetShaderResources(0, 1, &depthSRV);
+	auto* uav = localContactTraceTexture->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	context->CSSetShader(localContactShader.get(), nullptr, 0);
+	context->Dispatch(((sizeX + 1) / 2 + 7) / 8, ((sizeY + 1) / 2 + 7) / 8, 1);  // quarter resolution
+
+	uav = localContactTexture->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	auto* traceSRV = localContactTraceTexture->srv.get();
+	context->CSSetShaderResources(1, 1, &traceSRV);
+	context->CSSetShader(localContactBlurShader.get(), nullptr, 0);
+	context->Dispatch((sizeX + 7) / 8, (sizeY + 7) / 8, 1);
+
+	ID3D11ShaderResourceView* nullViews[2]{};
+	context->CSSetShaderResources(0, 2, nullViews);
+	ID3D11UnorderedAccessView* nullUAV = nullptr;
+	context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+	context->CSSetShader(nullptr, nullptr, 0);
+	ID3D11Buffer* nullBuffer = nullptr;
+	context->CSSetConstantBuffers(1, 1, &nullBuffer);
+
+	if (globals::state->frameAnnotations)
+		globals::state->EndPerfEvent();
+	globals::profiler->EndPass();
+
+	return true;
+}
+
+void ScreenSpaceShadows::CreateLocalContactTexture()
+{
+	// Occlusion and view depth (see LocalContactCS.hlsl).
+	D3D11_TEXTURE2D_DESC texDesc = screenSpaceShadowsTexture->desc;
+	texDesc.Width = (texDesc.Width + 1u) / 2u;
+	texDesc.Height = (texDesc.Height + 1u) / 2u;
+	texDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{ .Format = texDesc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D };
+	srvDesc.Texture2D.MipLevels = 1;
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{ .Format = texDesc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D };
+	const auto create = [&](const char* a_name) {
+		auto texture = std::make_unique<Texture2D>(texDesc, a_name);
+		texture->CreateSRV(srvDesc);
+		texture->CreateUAV(uavDesc);
+		return texture;
+	};
+	localContactTexture = create("SSS::LocalContact");
+	texDesc.Width = (texDesc.Width + 1u) / 2u;
+	texDesc.Height = (texDesc.Height + 1u) / 2u;
+	localContactTraceTexture = create("SSS::LocalContactTrace");
 }
 
 uint ScreenSpaceShadows::GetScaledSampleCount()
@@ -73,7 +295,7 @@ uint ScreenSpaceShadows::GetScaledSampleCount()
 	float referenceArea = referenceRes.x * referenceRes.y;
 	float currentArea = renderSize.x * renderSize.y;
 	float areaScale = std::sqrt(currentArea / referenceArea);
-	uint scaledSampleCount = static_cast<uint>(std::round(bendSettings.SampleCount * 60 * areaScale));
+	uint scaledSampleCount = static_cast<uint>(std::round(std::clamp(bendSettings.SampleCount, 1u, 4u) * 60 * areaScale));
 
 	// Quantize to steps of 8 to prevent frequent recompilation from small DRS oscillations
 	scaledSampleCount = ((scaledSampleCount + 7u) / 8u) * 8u;
@@ -84,23 +306,202 @@ uint ScreenSpaceShadows::GetScaledSampleCount()
 
 ID3D11ComputeShader* ScreenSpaceShadows::GetComputeRaymarch()
 {
-	uint scaledSampleCount = GetScaledSampleCount();
-
-	if (scaledSampleCount != lastCompiledSampleCount) {
-		lastCompiledSampleCount = scaledSampleCount;
+	if (raymarchInvalidateRequested.exchange(false))
 		InvalidateRaymarchShaders();
+	pendingRaymarchShaders.Publish();
+	// With nothing queued, a null variant is a failed compile. Retry those once the compile failure
+	// memo has been cleared, which the file watcher does on any shader or include edit.
+	if (!pendingRaymarchShaders.Pending()) {
+		const auto failureGeneration = Util::GetShaderCompileFailureGeneration();
+		if (failureGeneration != raymarchFailureGeneration) {
+			raymarchFailureGeneration = failureGeneration;
+			std::erase_if(raymarchShaders, [](const auto& entry) { return !entry.second; });
+		}
 	}
-
-	if (!raymarchCS) {
-		auto sampleCount = std::format("{}", scaledSampleCount);
-		std::vector<std::pair<const char*, const char*>> defines{ { "SAMPLE_COUNT", sampleCount.c_str() } };
+	const uint scaledSampleCount = GetScaledSampleCount();
+	const auto [slot, inserted] = raymarchShaders.try_emplace(scaledSampleCount);
+	if (inserted) {
+		const auto& sampleCount = raymarchSampleCountText.try_emplace(scaledSampleCount, std::format("{}", scaledSampleCount)).first->second;
+		Util::AsyncShaderSet::Defines defines{ { "SAMPLE_COUNT", sampleCount.c_str() } };
 		// TERRAIN_BLENDING flips DepthTexture's HLSL type from `Texture2D<unorm float>`
 		// (R24_UNORM_X8_TYPELESS game depth) to `Texture2D<float>` (R32_FLOAT blendedDepth).
 		if (globals::features::terrainBlending.loaded)
 			defines.push_back({ "TERRAIN_BLENDING", "" });
-		raymarchCS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\ScreenSpaceShadows\\RaymarchCS.hlsl", defines, "cs_5_0");
+		pendingRaymarchShaders.Add(slot->second, L"Data\\Shaders\\ScreenSpaceShadows\\RaymarchCS.hlsl", std::move(defines));
 	}
-	return raymarchCS;
+	if (slot->second)
+		return slot->second.get();
+
+	ID3D11ComputeShader* closest = nullptr;
+	uint distance = UINT_MAX;
+	for (const auto& [count, shader] : raymarchShaders) {
+		const uint delta = count > scaledSampleCount ? count - scaledSampleCount : scaledSampleCount - count;
+		if (shader && delta < distance) {
+			closest = shader.get();
+			distance = delta;
+		}
+	}
+	return closest;
+}
+
+ID3D11ComputeShader* ScreenSpaceShadows::GetDenoiseCS(bool a_crossRay)
+{
+	ReleaseAuxShadersIfRequested();
+	auto& shader = denoiseCS[a_crossRay ? 1 : 0];
+	if (!shader && !denoiseCompileFailed) {
+		std::vector<std::pair<const char*, const char*>> defines;
+		if (globals::features::terrainBlending.loaded)
+			defines.push_back({ "TERRAIN_BLENDING", "" });
+		if (a_crossRay)
+			defines.push_back({ "CROSS_RAY", "" });
+		shader = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\ScreenSpaceShadows\\DenoiseCS.hlsl", defines, "cs_5_0");
+		if (!shader) {
+			logger::error("[SSS] Failed to compile the denoise shader, denoising disabled");
+			denoiseCompileFailed = true;
+		}
+	}
+	return shader;
+}
+
+void ScreenSpaceShadows::DenoiseShadows(ID3D11ShaderResourceView* a_depthSRV, uint a_width, uint a_height)
+{
+	auto crossRayShader = GetDenoiseCS(true);
+	auto tileShader = GetDenoiseCS(false);
+	if (!crossRayShader || !tileShader || !denoiseTexture)
+		return;
+
+	TracyD3D11Zone(globals::state->tracyCtx, "SSS - Denoise");
+	globals::profiler->BeginPass("ScreenSpaceShadows::Denoise");
+
+	auto context = globals::d3d::context;
+	const uint groupsX = (a_width + 7) / 8;
+	const uint groupsY = (a_height + 7) / 8;
+
+	ID3D11UnorderedAccessView* uav = denoiseTexture->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	ID3D11ShaderResourceView* views[2] = { a_depthSRV, screenSpaceShadowsTexture->srv.get() };
+	context->CSSetShaderResources(0, 2, views);
+	context->CSSetShader(crossRayShader, nullptr, 0);
+	context->Dispatch(groupsX, groupsY, 1);
+
+	views[1] = nullptr;
+	context->CSSetShaderResources(0, 2, views);
+	uav = screenSpaceShadowsTexture->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	views[1] = denoiseTexture->srv.get();
+	context->CSSetShaderResources(0, 2, views);
+	context->CSSetShader(tileShader, nullptr, 0);
+	context->Dispatch(groupsX, groupsY, 1);
+
+	views[1] = nullptr;
+	context->CSSetShaderResources(0, 2, views);
+
+	globals::profiler->EndPass();
+}
+
+ID3D11ComputeShader* ScreenSpaceShadows::GetShadowMaskFilterCS()
+{
+	ReleaseAuxShadersIfRequested();
+	if (!shadowMaskFilterCS && !shadowMaskFilterCompileFailed) {
+		std::vector<std::pair<const char*, const char*>> defines;
+		if (globals::features::terrainBlending.loaded)
+			defines.push_back({ "TERRAIN_BLENDING", "" });
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		if (filteredShadowMaskTexture && filteredShadowMaskTexture->uav)
+			filteredShadowMaskTexture->uav->GetDesc(&uavDesc);
+		if (DirectX::FormatDataType(uavDesc.Format) == DirectX::FORMAT_TYPE_UNORM)
+			defines.push_back({ "SHADOW_MASK_UNORM", "" });
+		shadowMaskFilterCS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\ScreenSpaceShadows\\ShadowMaskFilterCS.hlsl", defines, "cs_5_0");
+		if (!shadowMaskFilterCS) {
+			logger::error("[SSS] Failed to compile the shadow mask filter shader, shadow mask filtering disabled");
+			shadowMaskFilterCompileFailed = true;
+		}
+	}
+	return shadowMaskFilterCS;
+}
+
+void ScreenSpaceShadows::FilterShadowMask()
+{
+	auto renderer = globals::game::renderer;
+	if (!filteredShadowMaskTexture || !renderer)
+		return;
+
+	auto& shadowMask = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kSHADOW_MASK];
+	auto* depthSRV = Util::GetCurrentSceneDepthSRV(false);
+	if (!shadowMask.texture || !shadowMask.SRV || !depthSRV)
+		return;
+
+	auto shader = GetShadowMaskFilterCS();
+	if (!shader)
+		return;
+
+	ZoneScopedS(8);
+	TracyD3D11Zone(globals::state->tracyCtx, "SSS - Shadow Mask Filter");
+	globals::profiler->BeginPass("ScreenSpaceShadows::ShadowMaskFilter");
+
+	auto context = globals::d3d::context;
+
+	D3D11_TEXTURE2D_DESC maskDesc{};
+	REX::W32::AsReal(shadowMask.texture)->GetDesc(&maskDesc);
+
+	D3D11_TEXTURE2D_DESC depthDesc{};
+	{
+		winrt::com_ptr<ID3D11Resource> depthResource;
+		depthSRV->GetResource(depthResource.put());
+		winrt::com_ptr<ID3D11Texture2D> depthTexture;
+		if (depthResource && depthResource.try_as(depthTexture) && depthTexture)
+			depthTexture->GetDesc(&depthDesc);
+	}
+	if (!depthDesc.Width || !depthDesc.Height)
+		depthDesc = maskDesc;
+
+	const float2 maskSize = { (float)maskDesc.Width, (float)maskDesc.Height };
+	const float2 renderSize = Util::ConvertToDynamic(maskSize, true);
+	const uint copyWidth = std::min((uint)std::ceil(renderSize.x), maskDesc.Width);
+	const uint copyHeight = std::min((uint)std::ceil(renderSize.y), maskDesc.Height);
+	if (!copyWidth || !copyHeight) {
+		globals::profiler->EndPass();
+		return;
+	}
+
+	const bool reverseZ = globals::features::reverseZ.IsActive();
+
+	ShadowMaskFilterCB data{};
+	data.CameraData = Util::GetCameraData();
+	data.DepthScale = { (float)depthDesc.Width / maskSize.x, (float)depthDesc.Height / maskSize.y };
+	data.RenderSize = { (float)copyWidth, (float)copyHeight };
+	data.FarDepthValue = reverseZ ? 0.0f : 1.0f;
+	data.ReverseZ = reverseZ;
+	shadowMaskFilterCB->Update(data);
+
+	ID3D11ShaderResourceView* views[2] = { REX::W32::AsReal(shadowMask.SRV), depthSRV };
+	context->CSSetShaderResources(0, 2, views);
+
+	auto uav = filteredShadowMaskTexture->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+
+	auto buffer = shadowMaskFilterCB->CB();
+	context->CSSetConstantBuffers(0, 1, &buffer);
+
+	context->CSSetShader(shader, nullptr, 0);
+	context->Dispatch((copyWidth + 7) / 8, (copyHeight + 7) / 8, 1);
+
+	views[0] = nullptr;
+	views[1] = nullptr;
+	context->CSSetShaderResources(0, 2, views);
+
+	uav = nullptr;
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+
+	buffer = nullptr;
+	context->CSSetConstantBuffers(0, 1, &buffer);
+
+	context->CSSetShader(nullptr, nullptr, 0);
+
+	D3D11_BOX box{ 0, 0, 0, copyWidth, copyHeight, 1 };
+	context->CopySubresourceRegion(REX::W32::AsReal(shadowMask.texture), 0, 0, 0, 0, filteredShadowMaskTexture->resource.get(), 0, &box);
+
+	globals::profiler->EndPass();
 }
 
 void ScreenSpaceShadows::DrawShadows()
@@ -110,8 +511,23 @@ void ScreenSpaceShadows::DrawShadows()
 
 	auto context = globals::d3d::context;
 
+	auto smState = globals::game::smState;
 	auto accumulator = *globals::game::currentAccumulator.get();
-	auto dirLight = skyrim_cast<RE::NiDirectionalLight*>(accumulator->GetRuntimeData().activeShadowSceneNode->GetRuntimeData().sunLight->light.get());
+	if (!smState || !accumulator)
+		return;
+
+	const auto* scene = accumulator->GetRuntimeData().activeShadowSceneNode;
+	if (scene != smState->shadowSceneNode[0])
+		return;
+
+	const auto* sunLight = scene->GetRuntimeData().sunLight;
+	auto dirLight = sunLight ? skyrim_cast<RE::NiDirectionalLight*>(sunLight->light.get()) : nullptr;
+	if (!dirLight)
+		return;
+
+	auto* raymarch = GetComputeRaymarch();
+	if (!raymarch)
+		return;
 
 	auto& directionNi = dirLight->GetWorldDirection();
 	float3 light = { directionNi.x, directionNi.y, directionNi.z };
@@ -182,8 +598,9 @@ void ScreenSpaceShadows::DrawShadows()
 				data.WaveOffset[0] = dispatchData.WaveOffset_Shader[0];
 				data.WaveOffset[1] = dispatchData.WaveOffset_Shader[1];
 
-				data.FarDepthValue = 1.0f;
-				data.NearDepthValue = 0.0f;
+				const bool reverseZ = globals::features::reverseZ.IsActive();
+				data.FarDepthValue = reverseZ ? 0.0f : 1.0f;
+				data.NearDepthValue = reverseZ ? 1.0f : 0.0f;
 
 				data.DynamicRes = dynamicRes;
 
@@ -192,12 +609,20 @@ void ScreenSpaceShadows::DrawShadows()
 
 				data.settings = bendSettings;
 
+				std::copy_n(lightProj, 4, data.LightProjection);
+				const auto cameraData = Util::GetCameraData();
+				data.CameraData[0] = cameraData.x;
+				data.CameraData[1] = cameraData.y;
+				data.CameraData[2] = cameraData.z;
+				data.CameraData[3] = cameraData.w;
+
 				raymarchCB->Update(data);
 			}
 
 			{
 				TracyD3D11Zone(globals::state->tracyCtx, "SSS - Dispatch Sweep");
-				context->Dispatch(dispatchData.WaveCount[0], dispatchData.WaveCount[1], dispatchData.WaveCount[2]);
+				// Each group shades the texels of two neighbouring rays
+				context->Dispatch(dispatchData.WaveCount[0] / 2, dispatchData.WaveCount[1], dispatchData.WaveCount[2]);
 			}
 		}
 
@@ -211,10 +636,13 @@ void ScreenSpaceShadows::DrawShadows()
 	float InvTexSizeX = 1.0f / (float)viewportSize[0];
 	float InvTexSizeY = 1.0f / (float)viewportSize[1];
 
-	Dispatch(GetComputeRaymarch(), lightProjectionF.data(), InvTexSizeX, InvTexSizeY);
+	Dispatch(raymarch, lightProjectionF.data(), InvTexSizeX, InvTexSizeY);
 
-	ID3D11ShaderResourceView* views[1]{ nullptr };
-	context->CSSetShaderResources(0, 1, views);
+	if (bendSettings.Denoise)
+		DenoiseShadows(depthSRV, (uint)viewportSize[0], (uint)viewportSize[1]);
+
+	ID3D11ShaderResourceView* views[2]{ nullptr, nullptr };
+	context->CSSetShaderResources(0, 2, views);
 
 	ID3D11UnorderedAccessView* uavs[1]{ nullptr };
 	context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
@@ -228,35 +656,54 @@ void ScreenSpaceShadows::DrawShadows()
 	context->CSSetConstantBuffers(1, 1, &buffer);
 }
 
-void ScreenSpaceShadows::Prepass()
+void ScreenSpaceShadows::PostPrepass()
 {
 	auto context = globals::d3d::context;
 
-	float white[4] = { 1, 1, 1, 1 };
-	context->ClearUnorderedAccessViewFloat(screenSpaceShadowsTexture->uav.get(), white);
+	if (bendSettings.FilterShadowMask && shadowMaskFrame == globals::state->frameCount)
+		FilterShadowMask();
 
-	if (auto sky = globals::game::sky)
-		if (bendSettings.Enable && sky->mode.get() == RE::Sky::Mode::kFull) {
-			DrawShadows();
-		}
+	auto sky = globals::game::sky;
+	const bool drawShadows = sky && bendSettings.Enable && sky->mode.get() == RE::Sky::Mode::kFull;
+
+	if (drawShadows || !shadowTextureCleared) {
+		float white[4] = { 1, 1, 1, 1 };
+		globals::profiler->BeginPass("ScreenSpaceShadows::Clear");
+		context->ClearUnorderedAccessViewFloat(screenSpaceShadowsTexture->uav.get(), white);
+		globals::profiler->EndPass();
+	}
+	shadowTextureCleared = !drawShadows;
+
+	if (drawShadows)
+		DrawShadows();
 
 	auto view = screenSpaceShadowsTexture->srv.get();
 	context->PSSetShaderResources(45, 1, &view);
+
+	// Unbound while off: GetLocalContactShadow sees zero dimensions and skips its loads.
+	const bool localContactDrawn = localContact.LocalContactEnable && !globals::features::lightLimitFix.DrawsContactShadows() && DrawLocalContactShadows();
+	ID3D11ShaderResourceView* localView = localContactDrawn ? localContactTexture->srv.get() : nullptr;
+	context->PSSetShaderResources(46, 1, &localView);
 }
 
 void ScreenSpaceShadows::LoadSettings(json& o_json)
 {
 	bendSettings = o_json;
+	localContact = o_json;
+	// Malformed or hand-edited values: keep every setting in its slider range.
+	localContact.LocalContactStrength = std::clamp(localContact.LocalContactStrength, 0.0f, 1.0f);
 }
 
 void ScreenSpaceShadows::SaveSettings(json& o_json)
 {
 	o_json = bendSettings;
+	o_json.update(json(localContact));
 }
 
 void ScreenSpaceShadows::RestoreDefaultSettings()
 {
 	bendSettings = {};
+	localContact = {};
 }
 
 bool ScreenSpaceShadows::HasShaderDefine(RE::BSShader::Type)
@@ -266,7 +713,18 @@ bool ScreenSpaceShadows::HasShaderDefine(RE::BSShader::Type)
 
 void ScreenSpaceShadows::SetupResources()
 {
+	// Runs again whenever the engine remakes its render targets, as after minimising the window.
+	for (auto** texture : { &screenSpaceShadowsTexture, &denoiseTexture, &filteredShadowMaskTexture }) {
+		delete *texture;
+		*texture = nullptr;
+	}
+	for (auto** buffer : { &raymarchCB, &localContactCB, &shadowMaskFilterCB }) {
+		delete *buffer;
+		*buffer = nullptr;
+	}
+
 	raymarchCB = new ConstantBuffer(ConstantBufferDesc<RaymarchCB>(), "SSS::RaymarchCB");
+	localContactCB = new ConstantBuffer(ConstantBufferDesc<LocalContactCB>(), "SSS::LocalContactCB");
 
 	{
 		auto device = globals::d3d::device;
@@ -279,10 +737,11 @@ void ScreenSpaceShadows::SetupResources()
 		samplerDesc.MaxAnisotropy = 1;
 		samplerDesc.MinLOD = 0;
 		samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
-		samplerDesc.BorderColor[0] = 1.0f;
-		samplerDesc.BorderColor[1] = 1.0f;
-		samplerDesc.BorderColor[2] = 1.0f;
-		samplerDesc.BorderColor[3] = 1.0f;
+		const float farDepth = globals::features::reverseZ.IsActive() ? 0.0f : 1.0f;
+		samplerDesc.BorderColor[0] = farDepth;
+		samplerDesc.BorderColor[1] = farDepth;
+		samplerDesc.BorderColor[2] = farDepth;
+		samplerDesc.BorderColor[3] = farDepth;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, &pointBorderSampler));
 		Util::SetResourceName(pointBorderSampler, "SSS::PointBorderSampler");
 	}
@@ -294,10 +753,12 @@ void ScreenSpaceShadows::SetupResources()
 		D3D11_TEXTURE2D_DESC texDesc{};
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 
-		shadowMask.texture->GetDesc(&texDesc);
-		shadowMask.SRV->GetDesc(&srvDesc);
+		REX::W32::AsReal(shadowMask.texture)->GetDesc(&texDesc);
+		REX::W32::AsReal(shadowMask.SRV)->GetDesc(&srvDesc);
 
-		texDesc.Format = DXGI_FORMAT_R8_UNORM;
+		// Store normal front-facing visibility and the reversed depth-offset
+		// visibility used by back-facing SSS/transmission receivers.
+		texDesc.Format = DXGI_FORMAT_R8G8_UNORM;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
 		srvDesc.Format = texDesc.Format;
@@ -310,6 +771,46 @@ void ScreenSpaceShadows::SetupResources()
 		screenSpaceShadowsTexture = new Texture2D(texDesc, "SSS::ShadowTexture");
 		screenSpaceShadowsTexture->CreateSRV(srvDesc);
 		screenSpaceShadowsTexture->CreateUAV(uavDesc);
+		CreateLocalContactTexture();
+
+		denoiseTexture = new Texture2D(texDesc, "SSS::DenoiseTexture");
+		denoiseTexture->CreateSRV(srvDesc);
+		denoiseTexture->CreateUAV(uavDesc);
+	}
+
+	shadowMaskFilterCB = new ConstantBuffer(ConstantBufferDesc<ShadowMaskFilterCB>(), "SSS::ShadowMaskFilterCB");
+
+	{
+		auto device = globals::d3d::device;
+		auto shadowMask = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kSHADOW_MASK];
+
+		D3D11_TEXTURE2D_DESC texDesc{};
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+
+		REX::W32::AsReal(shadowMask.texture)->GetDesc(&texDesc);
+		REX::W32::AsReal(shadowMask.SRV)->GetDesc(&srvDesc);
+
+		UINT formatSupport = 0;
+		if (texDesc.SampleDesc.Count == 1 &&
+			SUCCEEDED(device->CheckFormatSupport(srvDesc.Format, &formatSupport)) &&
+			(formatSupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) {
+			texDesc.MipLevels = 1;
+			texDesc.ArraySize = 1;
+			texDesc.Usage = D3D11_USAGE_DEFAULT;
+			texDesc.CPUAccessFlags = 0;
+			texDesc.MiscFlags = 0;
+			texDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+
+			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+				.Format = srvDesc.Format,
+				.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+				.Texture2D = { .MipSlice = 0 }
+			};
+			filteredShadowMaskTexture = new Texture2D(texDesc, "SSS::FilteredShadowMask");
+			filteredShadowMaskTexture->CreateUAV(uavDesc);
+		} else {
+			logger::warn("[SSS] Shadow mask format {} has no typed UAV support, shadow mask filter disabled", magic_enum::enum_name(srvDesc.Format));
+		}
 	}
 }
 #undef I18N_KEY_PREFIX

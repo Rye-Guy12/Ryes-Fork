@@ -99,6 +99,11 @@ jobs:
                         - '**.hlsli'
                         - 'package/Shaders/**'
                         - 'features/**/Shaders/**'
+                        # The runtime-shader sweep runs from the PR checkout and reads its
+                        # shader paths, entry points and defines from the C++ compile calls.
+                        - 'tools/validate-runtime-shaders.py'
+                        - 'tools/validate_changed_shaders.py'
+                        - 'src/**'
                   base_sha: ${{ github.event.pull_request.base.sha }}
                   sha: ${{ github.event.pull_request.head.sha }}
 
@@ -183,7 +188,7 @@ jobs:
               if: steps.gen_notes.outputs.notes_generated == 'true'
               uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
               with:
-                  name: "Community Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
+                  name: "Bottled Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
                   tag: v${{ needs.build.outputs.version }}-pr${{ github.event.pull_request.number }}
                   # Anchor the preview tag to the PR head, not the base tip.
                   # Without this, pull_request_target makes GITHUB_SHA the base
@@ -193,7 +198,7 @@ jobs:
                   # semantic-release's floor for every RC cut from dev.
                   commit: ${{ github.event.pull_request.head.sha }}
                   prerelease: true
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z,${{ github.workspace }}/dist/CommunityShaders_AIO-*.zip"
+                  artifacts: "${{ github.workspace }}/dist/BottledShaders_AIO-*.7z,${{ github.workspace }}/dist/BottledShaders_AIO-*.zip"
                   bodyFile: release-notes.md
                   allowUpdates: true
                   replacesArtifacts: true
@@ -203,13 +208,13 @@ jobs:
               if: steps.gen_notes.outputs.notes_generated != 'true'
               uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
               with:
-                  name: "Community Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
+                  name: "Bottled Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
                   tag: v${{ needs.build.outputs.version }}-pr${{ github.event.pull_request.number }}
                   # Anchor to the PR head, not the base tip — see the custom-notes
                   # step above for why dev-reachable preview tags break releases.
                   commit: ${{ github.event.pull_request.head.sha }}
                   prerelease: true
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z,${{ github.workspace }}/dist/CommunityShaders_AIO-*.zip"
+                  artifacts: "${{ github.workspace }}/dist/BottledShaders_AIO-*.7z,${{ github.workspace }}/dist/BottledShaders_AIO-*.zip"
                   generateReleaseNotes: true
                   allowUpdates: true
                   replacesArtifacts: true

@@ -4,12 +4,12 @@
 #include <cctype>
 #include <ranges>
 
-#include <DirectXTex.h>
-#include <pystring/pystring.h>
-
 #include "I18n/I18n.h"
 #include "State.h"
+#include "TerrainHeightMap.h"
 #include "Util.h"
+#include "Utils/DebugSection.h"
+#include "Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.terrain_shadows."
 
@@ -21,10 +21,10 @@ namespace
 	}
 
 	class TimeJumpEventHandler :
-		public RE::BSTEventSink<RE::TESWaitStopEvent>,
-		public RE::BSTEventSink<RE::TESSleepStopEvent>,
-		public RE::BSTEventSink<RE::TESFastTravelEndEvent>,
-		public RE::BSTEventSink<RE::BGSActorCellEvent>
+	    public RE::BSTEventSink<RE::TESWaitStopEvent>,
+	    public RE::BSTEventSink<RE::TESSleepStopEvent>,
+	    public RE::BSTEventSink<RE::TESFastTravelEndEvent>,
+	    public RE::BSTEventSink<RE::BGSActorCellEvent>
 	{
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::TESWaitStopEvent*, RE::BSTEventSource<RE::TESWaitStopEvent>*) override
@@ -131,11 +131,14 @@ namespace
 
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
+
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	TerrainShadows::Settings,
-	EnableTerrainShadow)
+	EnableTerrainShadow,
+	HalfResShadowMap,
+	ReplaceFarCascadeTerrain)
 
 void TerrainShadows::PostPostLoad()
 {
@@ -183,133 +186,64 @@ void TerrainShadows::SaveSettings(json& o_json)
 void TerrainShadows::DrawSettings()
 {
 	ImGui::Checkbox(T(TKEY("enable_terrain_shadow"), "Enable Terrain Shadow"), &settings.EnableTerrainShadow);
+	ImGui::Checkbox(T(TKEY("half_res_shadow_map"), "Half Resolution Shadow Map"), &settings.HalfResShadowMap);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("half_res_shadow_map_tooltip"), "Stores terrain shadows at half the height map's resolution.\nUses a quarter of the video memory; distant terrain shadows are slightly softer."));
+	ImGui::Checkbox(T(TKEY("replace_far_cascade_terrain"), "Replace Far Cascade Terrain"), &settings.ReplaceFarCascadeTerrain);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("replace_far_cascade_terrain_tooltip"), "Stops drawing terrain into the farthest sun shadow cascade and relies on terrain shadows there instead. Saves some shadow rendering, but ridges lower than a few metres no longer cast shadows at that distance."));
+}
 
-	if (ImGui::CollapsingHeader(T(TKEY("debug"), "Debug"))) {
-		std::string curr_worldspace = "N/A";
-		std::string curr_worldspace_name = "N/A";
-		auto tes = RE::TES::GetSingleton();
-		if (tes) {
-			auto worldspace = tes->GetRuntimeData2().worldSpace;
-			if (worldspace) {
-				curr_worldspace = worldspace->GetFormEditorID();
-				curr_worldspace_name = worldspace->GetName();
-			}
+void TerrainShadows::DrawDebugSection()
+{
+	Util::DebugSection section;
+	if (!section)
+		return;
+
+	std::string curr_worldspace = "N/A";
+	std::string curr_worldspace_name = "N/A";
+	auto tes = RE::TES::GetSingleton();
+	if (tes) {
+		auto worldspace = tes->GetRuntimeData2().worldSpace;
+		if (worldspace) {
+			curr_worldspace = worldspace->GetFormEditorID();
+			curr_worldspace_name = worldspace->GetName();
 		}
-		ImGui::Text(fmt::format("Current worldspace: {} ({})", curr_worldspace, curr_worldspace_name).c_str());
-		ImGui::Text(fmt::format("Has height map: {}", heightmaps.contains(curr_worldspace)).c_str());
+	}
+	const auto* i18n = I18n::GetSingleton();
+	ImGui::TextUnformatted(i18n->Format(TKEY("debug_current_worldspace"), { { "editor_id", curr_worldspace }, { "name", curr_worldspace_name } }, "Current worldspace: {editor_id} ({name})").c_str());
+	ImGui::TextUnformatted(i18n->Format(TKEY("debug_has_height_map"), { { "value", globals::terrainHeightMap->Contains(curr_worldspace) ? T(TKEY("debug_yes"), "yes") : T(TKEY("debug_no"), "no") } }, "Has height map: {value}").c_str());
 
-		ImGui::Separator();
+	ImGui::Separator();
 
-		ImGui::BulletText("shadowUpdateCBData");
-		ImGui::Indent();
-		{
-			ImGui::Text(fmt::format("LightPxDir: ({}, {})", shadowUpdateCBData.LightPxDir.x, shadowUpdateCBData.LightPxDir.y).c_str());
-			ImGui::Text(fmt::format("LightDeltaZ: ({}, {})", shadowUpdateCBData.LightDeltaZ.x, shadowUpdateCBData.LightDeltaZ.y).c_str());
-			ImGui::Text(fmt::format("StartPxCoord: {}", shadowUpdateCBData.StartPxCoord).c_str());
-			ImGui::Text(fmt::format("PxSize: ({}, {})", shadowUpdateCBData.PxSize.x, shadowUpdateCBData.PxSize.y).c_str());
-		}
-		ImGui::Unindent();
+	ImGui::BulletText("shadowUpdateCBData");  // i18n-ignore: struct name
+	ImGui::Indent();
+	{
+		ImGui::TextUnformatted(fmt::format("LightPxDir: ({}, {})", shadowUpdateCBData.LightPxDir.x, shadowUpdateCBData.LightPxDir.y).c_str());     // i18n-ignore: field name
+		ImGui::TextUnformatted(fmt::format("LightDeltaZ: ({}, {})", shadowUpdateCBData.LightDeltaZ.x, shadowUpdateCBData.LightDeltaZ.y).c_str());  // i18n-ignore: field name
+		ImGui::TextUnformatted(fmt::format("StartPxCoord: {}", shadowUpdateCBData.StartPxCoord).c_str());                                          // i18n-ignore: field name
+		ImGui::TextUnformatted(fmt::format("PxSize: ({}, {})", shadowUpdateCBData.PxSize.x, shadowUpdateCBData.PxSize.y).c_str());                 // i18n-ignore: field name
+	}
+	ImGui::Unindent();
 
-		if (ImGui::TreeNode(T(TKEY("buffer_viewer"), "Buffer Viewer"))) {
-			static float debugRescale = .1f;
-			ImGui::SliderFloat("View Resize", &debugRescale, 0.f, 1.f);
+	static float debugRescale = .1f;
+	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
 
-			if (texShadowHeight) {
-				BUFFER_VIEWER_NODE_BULLET(texShadowHeight, debugRescale)
-			}
-			ImGui::TreePop();
-		}
+	if (texShadowHeight) {
+		BUFFER_VIEWER_NODE_BULLET(texShadowHeight, debugRescale)
 	}
 }
 
 void TerrainShadows::ClearShaderCache()
 {
-	if (shadowUpdateProgram) {
-		shadowUpdateProgram->Release();
-		shadowUpdateProgram = nullptr;
-	}
+	shadowUpdateProgram = nullptr;
 
 	CompileComputeShaders();
 }
 
-void TerrainShadows::ParseHeightmapPath(std::filesystem::path p, bool xlodgen_style)
-{
-	auto filename = p.filename();
-	if (filename.extension() != ".dds")
-		return;
-	logger::debug("Found dds: {}", filename.string());
-
-	auto splitstr = pystring::split(filename.stem().string(), ".");
-	if (splitstr.size() != (xlodgen_style ? 9 : 10)) {
-		logger::debug("{} has incorrect number ({}) of fields", filename.string(), splitstr.size());
-		return;
-	}
-
-	bool middle_check = xlodgen_style ? ((splitstr[1] == "Terrain") && (splitstr[2] == "HeightMap")) : (splitstr[1] == "HeightMap");
-	if (middle_check) {
-		HeightMapMetadata metadata;
-		try {
-			if (xlodgen_style) {
-				metadata.worldspace = splitstr[0];
-				metadata.pos0.x = std::stoi(splitstr[3]) * 4096.f;
-				metadata.pos1.y = std::stoi(splitstr[4]) * 4096.f;
-				metadata.pos1.x = (std::stoi(splitstr[5]) + 1) * 4096.f;
-				metadata.pos0.y = (std::stoi(splitstr[6]) + 1) * 4096.f;
-				metadata.pos0.z = -32767 * 8.f;
-				metadata.pos1.z = 32767 * 8.f;
-				metadata.zRange.x = std::stoi(splitstr[7]) * 8.f;
-				metadata.zRange.y = std::stoi(splitstr[8]) * 8.f;
-			} else {
-				metadata.worldspace = splitstr[0];
-				metadata.pos0.x = std::stoi(splitstr[2]) * 4096.f;
-				metadata.pos1.y = std::stoi(splitstr[3]) * 4096.f;
-				metadata.pos1.x = (std::stoi(splitstr[4]) + 1) * 4096.f;
-				metadata.pos0.y = (std::stoi(splitstr[5]) + 1) * 4096.f;
-				metadata.pos0.z = std::stoi(splitstr[6]) * 8.f;
-				metadata.pos1.z = std::stoi(splitstr[7]) * 8.f;
-				metadata.zRange.x = std::stoi(splitstr[8]) * 8.f;
-				metadata.zRange.y = std::stoi(splitstr[9]) * 8.f;
-			}
-		} catch (std::exception& e) {
-			logger::debug("Failed to parse {}. Error: {}", filename.string(), e.what());
-			return;
-		}
-
-		metadata.dir = p.parent_path().wstring();
-		metadata.filename = filename.string();
-
-		if (heightmaps.contains(metadata.worldspace))
-			logger::warn("{} has more than one height maps!", metadata.worldspace);
-		heightmaps[metadata.worldspace] = metadata;
-
-		logger::info("{} loaded.", filename.string());
-	} else
-		logger::debug("{} has unknown type ({})", filename.string(), splitstr[1]);
-}
-
 void TerrainShadows::SetupResources()
 {
-	logger::debug("Listing xLODGen height maps...");
-	{
-		std::filesystem::path texture_dir{ L"Data\\textures\\Terrain\\" };
-		std::error_code ec;
-		for (auto const& dir_entry : std::filesystem::directory_iterator{ texture_dir, ec }) {
-			auto dir_path = dir_entry.path();
-			if (!std::filesystem::is_directory(dir_path))
-				continue;
-
-			for (auto const& sub_dir_entry : std::filesystem::directory_iterator{ dir_path })
-				ParseHeightmapPath(sub_dir_entry.path(), true);
-		}
-	}
-
-	logger::debug("Listing height maps...");
-	{
-		std::filesystem::path texture_dir{ L"Data\\textures\\heightmaps\\" };
-		std::error_code ec;
-		for (auto const& dir_entry : std::filesystem::directory_iterator{ texture_dir, ec })
-			ParseHeightmapPath(dir_entry.path(), false);
-	}
+	globals::terrainHeightMap->Discover();
 
 	logger::debug("Creating constant buffers...");
 	{
@@ -331,99 +265,39 @@ void TerrainShadows::CompileComputeShaders()
 
 bool TerrainShadows::IsHeightMapReady()
 {
-	if (auto tes = RE::TES::GetSingleton())
-		if (auto worldspace = tes->GetRuntimeData2().worldSpace)
-			return cachedHeightmap && cachedHeightmap->worldspace == worldspace->GetFormEditorID();
-	return false;
+	return globals::terrainHeightMap->IsReady();
+}
+
+bool TerrainShadows::IsShadowMapReady()
+{
+	return loaded && settings.EnableTerrainShadow && IsHeightMapReady() && texShadowHeight && !needPrecompute;
 }
 
 TerrainShadows::PerFrame TerrainShadows::GetCommonBufferData()
 {
+	auto heightMap = globals::terrainHeightMap;
 	bool isHeightmapReady = IsHeightMapReady();
 
 	PerFrame data = {
-		.EnableTerrainShadow = settings.EnableTerrainShadow && isHeightmapReady,
+		.EnableTerrainShadow = IsShadowMapReady(),
 	};
 
 	if (isHeightmapReady) {
-		auto invScale = cachedHeightmap->pos1 - cachedHeightmap->pos0;
-		data.Scale = float3(1.f, 1.f, 1.f) / invScale;
-		data.Offset = -cachedHeightmap->pos0 * float2{ data.Scale.x, data.Scale.y };
-		data.ZRange = cachedHeightmap->zRange;
+		// One heightmap step of light descent, so the z blur spans about two texels in xy.
+		const float zBlurSteps = shadowMapHalfRes ? 0.5f : 1.0f;
+		data.Scale = heightMap->GetScale();
+		data.Offset = heightMap->GetOffset();
+		data.ZRange = heightMap->GetZRange();
+		const float stepDescent = -0.5f * (shadowUpdateCBData.LightDeltaZ.x + shadowUpdateCBData.LightDeltaZ.y) * (data.ZRange.y - data.ZRange.x);
+		data.ZBlur = stepDescent * zBlurSteps;
 	}
 
 	return data;
 }
 
-void TerrainShadows::LoadHeightmap()
-{
-	auto tes = globals::game::tes;
-	if (!tes)
-		return;
-
-	auto worldspace = tes->GetRuntimeData2().worldSpace;
-	while (worldspace && worldspace->parentWorld && worldspace->parentUseFlags.any(RE::TESWorldSpace::ParentUseFlag::kUseLandData))
-		worldspace = worldspace->parentWorld;
-
-	if (!worldspace)
-		return;
-
-	std::string worldspace_name = worldspace->GetFormEditorID();
-	if (!heightmaps.contains(worldspace_name))  // no height map for that, but we don't remove cache
-		return;
-
-	if (cachedHeightmap && cachedHeightmap->worldspace == worldspace_name)  // already cached
-		return;
-
-	auto device = globals::d3d::device;
-
-	logger::debug("Loading height map...");
-	{
-		auto& target_heightmap = heightmaps[worldspace_name];
-
-		DirectX::ScratchImage image;
-		try {
-			std::filesystem::path path{ target_heightmap.dir };
-			path /= target_heightmap.filename;
-
-			DX::ThrowIfFailed(LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, nullptr, image));
-		} catch (const DX::com_exception& e) {
-			logger::error("{}", e.what());
-			return;
-		}
-
-		ID3D11Resource* pResource = nullptr;
-		try {
-			DX::ThrowIfFailed(CreateTexture(device,
-				image.GetImages(), image.GetImageCount(),
-				image.GetMetadata(), &pResource));
-		} catch (const DX::com_exception& e) {
-			logger::error("{}", e.what());
-			return;
-		}
-
-		texHeightMap.release();
-		texHeightMap = std::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pResource), "TerrainShadows::HeightMap");
-
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
-			.Format = texHeightMap->desc.Format,
-			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-			.Texture2D = {
-				.MostDetailedMip = 0,
-				.MipLevels = 1 }
-		};
-		texHeightMap->CreateSRV(srvDesc);
-
-		cachedHeightmap = &heightmaps[worldspace_name];
-	}
-
-	shadowUpdateIdx = 0;
-	needPrecompute = true;
-}
-
 void TerrainShadows::Precompute()
 {
-	if (!cachedHeightmap)
+	if (!globals::terrainHeightMap->GetCached())
 		return;
 
 	logger::info("Creating shadow texture...");
@@ -436,11 +310,15 @@ void TerrainShadows::Precompute()
 			context->CSSetShaderResources(60, (uint)srvs.size(), srvs.data());
 		}
 
-		texShadowHeight.release();
+		texShadowHeight.reset();
 
+		auto texHeightMap = globals::terrainHeightMap->GetTexture();
+
+		shadowMapHalfRes = settings.HalfResShadowMap;
+		const uint divisor = shadowMapHalfRes ? 2u : 1u;
 		D3D11_TEXTURE2D_DESC texDesc = {
-			.Width = texHeightMap->desc.Width,
-			.Height = texHeightMap->desc.Height,
+			.Width = (texHeightMap->desc.Width + divisor - 1) / divisor,
+			.Height = (texHeightMap->desc.Height + divisor - 1) / divisor,
 			.MipLevels = 1,
 			.ArraySize = 1,
 			.Format = DXGI_FORMAT_R16G16_UNORM,
@@ -489,18 +367,29 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 		context->CSSetShaderResources(60, (uint)srvs.size(), srvs.data());
 	}
 
-	auto accumulator = *globals::game::currentAccumulator.get();
-	auto shadowSceneNode = accumulator->GetRuntimeData().activeShadowSceneNode;
+	// Runs before the world accumulator is current, which can still be a freed menu (e.g. local map) accumulator.
+	auto shadowSceneNode = globals::game::smState->shadowSceneNode[0];
 	if (!shadowSceneNode)
 		return false;
-	auto sunLight = skyrim_cast<RE::NiDirectionalLight*>(shadowSceneNode->GetRuntimeData().sunLight->light.get());
+
+	auto shadowSunLight = shadowSceneNode->GetRuntimeData().sunLight;
+	if (!shadowSunLight || !shadowSunLight->light)
+		return false;
+
+	auto sunLight = skyrim_cast<RE::NiDirectionalLight*>(shadowSunLight->light.get());
 	if (!sunLight)
 		return false;
 	TracyD3D11Zone(globals::state->tracyCtx, "Terrain Occlusion - Update Shadows");
 
 	/* ---- UPDATE CB ---- */
-	uint width = texHeightMap->desc.Width;
-	uint height = texHeightMap->desc.Height;
+	auto heightMap = globals::terrainHeightMap;
+	auto texHeightMap = heightMap->GetTexture();
+	auto cachedHeightmap = heightMap->GetCached();
+
+	if (!texShadowHeight)
+		return false;
+	uint width = texShadowHeight->desc.Width;
+	uint height = texShadowHeight->desc.Height;
 
 	// only update direction at the start of each cycle
 	static uint edgePxCoord;
@@ -517,34 +406,36 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 		// in UV
 		float3 invScale = cachedHeightmap->pos1 - cachedHeightmap->pos0;
 		invScale.z = cachedHeightmap->zRange.y - cachedHeightmap->zRange.x;
-		float3 dirLightPxDir = dirLightDir / invScale;
-		dirLightPxDir.x *= width;
-		dirLightPxDir.y *= height;
+		float2 dirLightPxDir = { dirLightDir.x / invScale.x * width, dirLightDir.y / invScale.y * height };
+		if (dirLightPxDir.x == 0.f && dirLightPxDir.y == 0.f)
+			dirLightPxDir = float2(1.f, 0.f);
 
-		float stepMult;
 		if (abs(dirLightPxDir.x) >= abs(dirLightPxDir.y)) {
-			stepMult = 1.f / abs(dirLightPxDir.x);
 			edgePxCoord = dirLightPxDir.x > 0 ? 0 : (width - 1);
 			signDir = dirLightPxDir.x > 0 ? 1 : -1;
+			dirLightPxDir.y /= abs(dirLightPxDir.x);
+			dirLightPxDir.x = static_cast<float>(signDir);
 			maxUpdates = (width + updateLength - 1) >> logUpdateLength;
 		} else {
-			stepMult = 1.f / abs(dirLightPxDir.y);
 			edgePxCoord = dirLightPxDir.y > 0 ? 0 : height - 1;
 			signDir = dirLightPxDir.y > 0 ? 1 : -1;
+			dirLightPxDir.x /= abs(dirLightPxDir.y);
+			dirLightPxDir.y = static_cast<float>(signDir);
 			maxUpdates = (height + updateLength - 1) >> logUpdateLength;
 		}
-		dirLightPxDir *= stepMult;
 
-		shadowUpdateCBData.LightPxDir = { dirLightPxDir.x, dirLightPxDir.y };
+		shadowUpdateCBData.LightPxDir = dirLightPxDir;
 
 		// soft shadow angles
 		float lenUV = float2{ dirLightDir.x, dirLightDir.y }.Length();
 		float dirLightAngle = atan2(-dirLightDir.z, lenUV);
 		float shadowSofteningRadiusAngle = RE::NI_PI / 180.f;
-		float upperAngle = std::max(0.f, dirLightAngle - shadowSofteningRadiusAngle);
-		float lowerAngle = std::min(RE::NI_HALF_PI - 1e-2f, dirLightAngle + shadowSofteningRadiusAngle);
+		float maxAngle = RE::NI_HALF_PI - 1e-2f;
+		float upperAngle = std::clamp(dirLightAngle - shadowSofteningRadiusAngle, 0.f, maxAngle);
+		float lowerAngle = std::clamp(dirLightAngle + shadowSofteningRadiusAngle, 0.f, maxAngle);
+		float stepLength = float2{ dirLightPxDir.x * invScale.x / width, dirLightPxDir.y * invScale.y / height }.Length();
 
-		shadowUpdateCBData.LightDeltaZ = -(lenUV / invScale.z * stepMult) * float2{ std::tan(upperAngle), std::tan(lowerAngle) };
+		shadowUpdateCBData.LightDeltaZ = -(stepLength / invScale.z) * float2{ std::tan(upperAngle), std::tan(lowerAngle) };
 	}
 
 	shadowUpdateCBData.PxSize = { 1.f / texHeightMap->desc.Width, 1.f / texHeightMap->desc.Height };
@@ -602,7 +493,25 @@ void TerrainShadows::ReflectionsPrepass()
 
 void TerrainShadows::EarlyPrepass()
 {
-	LoadHeightmap();
+	auto heightMap = globals::terrainHeightMap;
+	heightMap->LoadForCurrentWorldspace();
+	if (heightMap->GetLoadGeneration() != handledHeightMapGeneration) {
+		handledHeightMapGeneration = heightMap->GetLoadGeneration();
+		shadowUpdateIdx = 0;
+		needPrecompute = true;
+		if (!heightMap->GetCached() && texShadowHeight) {
+			auto context = globals::d3d::context;
+			ID3D11ShaderResourceView* nullView = nullptr;
+			context->PSSetShaderResources(60, 1, &nullView);
+			context->CSSetShaderResources(60, 1, &nullView);
+			texShadowHeight.reset();
+		}
+	}
+
+	if (texShadowHeight && shadowMapHalfRes != settings.HalfResShadowMap) {
+		shadowUpdateIdx = 0;
+		needPrecompute = true;
+	}
 
 	const auto requestedRefreshGeneration = Util::GetCompletedCelestialTransitionGeneration();
 	const bool timeJumpRefresh = requestedRefreshGeneration != handledTimeJumpRefreshGeneration;

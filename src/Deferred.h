@@ -29,8 +29,15 @@ public:
 		float4x4 InvShadowProj[2];
 		float2 EndSplitDistances;
 		float2 StartSplitDistances;
+		// Third sun cascade, which reaches past the two cascades above; Interior Sun samples its window entries.
+		float DistantEndSplit;
+		uint pad0[3];
+		float4x4 DistantShadowProj;
 	};
 	STATIC_ASSERT_ALIGNAS_16(DirectionalShadowLightData);
+	// Mirrored in ShadowSampling.hlsli, UpdateProbesCS.hlsl, VolumetricFogLightScatteringCS.hlsl,
+	// LightScattering.cs.hlsl and ApShadow.hlsli; a size change here must change all of them.
+	static_assert(sizeof(DirectionalShadowLightData) == 5 * sizeof(float4x4) + 2 * sizeof(float4));
 
 	/** @brief Creates render targets, samplers, and the directional shadow structured buffer. */
 	void SetupResources();
@@ -52,6 +59,28 @@ public:
 
 	/** @brief Dispatches the deferred composite compute shader and post-deferred feature passes. */
 	void DeferredPasses();
+
+	/** @brief Debug view modes for the deferred composite (developer only). */
+	enum class DebugView : uint
+	{
+		Off = 0,
+		Albedo,
+		Reflectance,
+		Normal,
+		Roughness,
+		Mask,
+		Diffuse,
+		Specular,
+		IndirectLight,
+		Reflections,
+		DynamicCubemaps,
+		DiffuseLighting,
+		AmbientOcclusion,
+		Count
+	};
+
+	/** @brief Draws the developer-only deferred debug view selector. */
+	void DrawSettings();
 
 	/** @brief Ends deferred rendering, restores forward targets, and triggers DeferredPasses. */
 	void EndDeferred();
@@ -82,6 +111,12 @@ public:
 	 */
 	void CopyShadowLightData();
 
+	/** @brief Retains the engine's directional shadow array for later medium passes. */
+	void CaptureDirectionalShadowMap();
+
+	/** @brief Returns the directional shadow array only with current-frame cascade data; in a sunlit interior without a shadow mask pass, the cascade depth itself. */
+	ID3D11ShaderResourceView* GetDirectionalShadowMap() const;
+
 	ID3D11BlendState* deferredBlendStates[7][2][13][2];
 	ID3D11BlendState* forwardBlendStates[7][2][13][2];
 
@@ -89,22 +124,49 @@ public:
 
 	ID3D11ComputeShader* mainCompositeCS = nullptr;
 	ID3D11ComputeShader* mainCompositeInteriorCS = nullptr;
+	bool postWaterHookInstalled = false;
 
 	// Directional shadow structured buffer (t98): cascade splits and projections.
 	Buffer* directionalShadowLights = nullptr;
 
+	// Deferred composite debug view (developer only). 0 = off; compiled into the
+	// composite shader only when a non-zero mode is selected.
+	DebugView debugView = DebugView::Off;
+
+	struct alignas(16) DebugViewCB
+	{
+		uint mode;
+		float3 pad;
+	};
+	STATIC_ASSERT_ALIGNAS_16(DebugViewCB);
+	ConstantBuffer* debugViewCB = nullptr;
+
 	bool deferredPass = false;
+
+	/// Set once DeferredPasses copies the finished opaque depth, cleared at frame start.
+	/// Util::GetCurrentSceneDepthSRV returns that final depth while set.
+	bool sceneDepthFinal = false;
 
 	ID3D11SamplerState* linearSampler = nullptr;
 	ID3D11SamplerState* pointSampler = nullptr;
 
 private:
+	winrt::com_ptr<ID3D11ShaderResourceView> directionalShadowMap;
+	uint32_t directionalShadowMapFrame = UINT32_MAX;
+	uint32_t directionalShadowDataFrame = UINT32_MAX;
+
 	template <typename T>
-	void SetShadowCascadeParameters(T& lightData, DirectionalShadowLightData& dd);
+	void SetShadowCascadeParameters(T& lightData, DirectionalShadowLightData& dd, const RE::BSShadowDirectionalLight& sun);
 
 public:
 	struct Hooks
 	{
+		struct PostWater_SetCamera
+		{
+			static void thunk(void* graphicsState, RE::NiCamera* camera, uint32_t flags);
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+		static void InstallPostWaterHook();
 		struct Main_RenderShadowMaps
 		{
 			static void thunk();
@@ -150,6 +212,7 @@ public:
 		/** @brief Installs all deferred rendering hooks into the game's vtables and call sites. */
 		static void Install()
 		{
+			InstallPostWaterHook();
 			stl::write_vfunc<0x35, BSCubeMapCamera_RenderCubemap>(RE::VTABLE_BSCubeMapCamera[0]);
 
 			stl::write_thunk_call<Main_RenderShadowMaps>(REL::RelocationID(35560, 36559).address() + Util::VersionedRelocation::Select(0x2EC, 0x2EC, 0x30A));

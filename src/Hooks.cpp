@@ -5,22 +5,47 @@
 #include "Utils/ExternalEmittance.h"
 #include "Utils/VersionedRelocation.h"
 
+#include "EngineFix.h"
 #include "Feature.h"
 #include "Globals.h"
 #include "Menu.h"
+#include "Menu/BackgroundBlur.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "TruePBR.h"
 #include "Util.h"
+#include "Utils/ShaderDescriptor.h"
+#include "VanillaBinding.h"
 
+#include "CSEditor/SceneManager/WeatherTransition.h"
 #include "Features/Effects11.h"
+#include "Features/ExponentialHeightFog.h"
+#include "Features/ExtendedHorizon.h"
+#include "Features/GrassLighting.h"
+#include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
+#include "Features/HiZOcclusion.h"
 #include "Features/InteriorSun.h"
 #include "Features/LightLimitFix.h"
+#include "Features/NeuralRendering.h"
+#include "Features/NightEye.h"
+#include "Features/ParticleSim.h"
+#include "Features/PostProcessing.h"
+#include "Features/ProceduralNightSky.h"
+#include "Features/RealRain.h"
+#include "Features/RemoteControl/FrameRecorder.h"
+#include "Features/RemoteControl/NvPerf.h"
+#include "Features/RenderDoc.h"
+#include "Features/ReverseZ.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
 #include "Features/SkySync.h"
+#include "Features/Skylighting.h"
+#include "Features/TreeInstancing.h"
 #include "Features/Upscaling.h"
 #include "Features/VolumetricLighting.h"
+#include "Features/WindFeature.h"
+#include "Wind.h"
 
 #include <unordered_map>
 
@@ -53,14 +78,14 @@ void RegisterShaderBytecode(void* Shader, const void* Bytecode, size_t BytecodeL
 	// Grab a copy since the pointer isn't going to be valid forever
 	auto codeCopy = std::make_shared<ShaderBytecode>(BytecodeLength);
 	memcpy(codeCopy->data(), Bytecode, BytecodeLength);
-	logger::debug(fmt::runtime("Saving shader at index {:x} with {} bytes:\t{:x}"), (std::uintptr_t)Shader, BytecodeLength, (std::uintptr_t)Bytecode);
+	logger::debug("Saving shader at index {:x} with {} bytes:\t{:x}", (std::uintptr_t)Shader, BytecodeLength, (std::uintptr_t)Bytecode);
 	std::scoped_lock lock(ShaderBytecodeMutex);
 	ShaderBytecodeMap.insert_or_assign(Shader, std::move(codeCopy));
 }
 
 std::shared_ptr<const ShaderBytecode> GetShaderBytecode(void* Shader)
 {
-	logger::debug(fmt::runtime("Loading shader at index {:x}"), (std::uintptr_t)Shader);
+	logger::debug("Loading shader at index {:x}", (std::uintptr_t)Shader);
 	std::scoped_lock lock(ShaderBytecodeMutex);
 	const auto entry = ShaderBytecodeMap.find(Shader);
 	return entry == ShaderBytecodeMap.end() ? nullptr : entry->second;
@@ -102,11 +127,15 @@ struct BSShader_LoadShaders
 
 		auto state = globals::state;
 		auto shaderCache = globals::shaderCache;
-		if (shaderCache->IsDiskCache() || shaderCache->IsDump()) {
-			if (shaderCache->IsDiskCache()) {
+		if ((shaderCache->IsDiskCache() && !shaderCache->backgroundCompilation) || shaderCache->IsDump()) {
+			shaderCache->SetPrecompiling(true);
+			const SKSE::stl::scope_exit endPrecompile([shaderCache]() noexcept { shaderCache->SetPrecompiling(false); });
+
+			if (shaderCache->IsDiskCache() && !shaderCache->backgroundCompilation) {
 				Feature::ForEachLoadedFeature("GenerateShaderPermutations", [shader](Feature* feature) {
 					feature->GenerateShaderPermutations(shader);
 				});
+				EngineFix::GenerateAllShaderPermutations(shader);
 			}
 
 			for (const auto& entry : shader->vertexShaders) {
@@ -114,40 +143,43 @@ struct BSShader_LoadShaders
 					if (const auto bytecode = GetShaderBytecode(entry->shader)) {
 						DumpShader(shader, entry, std::span(*bytecode));
 					} else {
-						logger::warn("No captured bytecode for vertex shader {} descriptor {:X}", shader->fxpFilename, entry->id);
+						logger::warn("No captured bytecode for vertex shader {} descriptor {:X}", shader->fxpFilename ? shader->fxpFilename : "Unknown", entry->id);
 					}
 				}
 				auto vertexShaderDesriptor = entry->id;
 				auto pixelShaderDescriptor = entry->id;
 				NormalizeLegacyUtilityDescriptors(*shader, vertexShaderDesriptor, pixelShaderDescriptor);
 				state->ModifyShaderLookup(*shader, vertexShaderDesriptor, pixelShaderDescriptor);
-				shaderCache->GetVertexShader(*shader, vertexShaderDesriptor);
+				shaderCache->GetVertexShader(*shader, vertexShaderDesriptor, true);
 			}
 			for (const auto& entry : shader->pixelShaders) {
 				if (entry->shader && shaderCache->IsDump()) {
 					if (const auto bytecode = GetShaderBytecode(entry->shader)) {
 						DumpShader(shader, entry, std::span(*bytecode));
 					} else {
-						logger::warn("No captured bytecode for pixel shader {} descriptor {:X}", shader->fxpFilename, entry->id);
+						logger::warn("No captured bytecode for pixel shader {} descriptor {:X}", shader->fxpFilename ? shader->fxpFilename : "Unknown", entry->id);
 					}
 				}
 				auto vertexShaderDesriptor = entry->id;
 				auto pixelShaderDescriptor = entry->id;
 				NormalizeLegacyUtilityDescriptors(*shader, vertexShaderDesriptor, pixelShaderDescriptor);
-				state->ModifyShaderLookup(*shader, vertexShaderDesriptor, pixelShaderDescriptor);
-				shaderCache->GetPixelShader(*shader, pixelShaderDescriptor);
+				auto forwardVertexDescriptor = vertexShaderDesriptor;
+				auto forwardPixelDescriptor = pixelShaderDescriptor;
+				state->ModifyShaderLookup(*shader, forwardVertexDescriptor, forwardPixelDescriptor);
+				shaderCache->GetPixelShader(*shader, forwardPixelDescriptor, true);
 				state->ModifyShaderLookup(*shader, vertexShaderDesriptor, pixelShaderDescriptor, true);
-				shaderCache->GetPixelShader(*shader, pixelShaderDescriptor);
+				shaderCache->GetPixelShader(*shader, pixelShaderDescriptor, true);
 			}
 
 			if (shaderCache->IsDiskCache() && shader->shaderType.get() == RE::BSShader::Type::Effect) {
 				constexpr auto sharedRuntimeUnionDescriptor =
 					static_cast<std::uint32_t>(SIE::ShaderCache::EffectShaderFlags::MultBlend) |
 					static_cast<std::uint32_t>(SIE::ShaderCache::EffectShaderFlags::MotionVectorsNormals);
-				shaderCache->GetPixelShader(*shader, sharedRuntimeUnionDescriptor);
+				shaderCache->GetPixelShader(*shader, sharedRuntimeUnionDescriptor, true);
 				shaderCache->GetPixelShader(*shader,
 					sharedRuntimeUnionDescriptor |
-						static_cast<std::uint32_t>(SIE::ShaderCache::EffectShaderFlags::Deferred));
+						static_cast<std::uint32_t>(SIE::ShaderCache::EffectShaderFlags::Deferred),
+					true);
 			}
 		}
 		BSShaderHooks::hk_LoadShaders(shader, stream);
@@ -160,8 +192,34 @@ bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertex
 	auto state = globals::state;
 	auto shaderCache = globals::shaderCache;
 
+	const auto type = shader->shaderType.get();
+	if (type == RE::BSShader::Type::Lighting) {
+		constexpr auto pbrMato = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::PbrMato);
+		constexpr auto landscapeSeams = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::LandscapeSeams);
+		if (pixelDescriptor & pbrMato) {
+			vertexDescriptor &= ~static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Deferred);
+			// Cached hybrid shaders can outlive the replacement toggle. Vanilla needs the base descriptor.
+			if (!shaderCache->IsEnabled() || !state->ShaderEnabled(type))
+				pixelDescriptor &= ~pbrMato;
+		}
+
+		// Vanilla has no shader for either flag. Drop them if the terrain or hybrid shader is unavailable.
+		constexpr auto optionalLightingFlags = landscapeSeams | pbrMato;
+		if (pixelDescriptor & optionalLightingFlags) {
+			auto probeVertexDescriptor = vertexDescriptor;
+			auto probePixelDescriptor = pixelDescriptor;
+			state->ModifyShaderLookup(*shader, probeVertexDescriptor, probePixelDescriptor);
+			if (shaderCache->GetVertexShader(*shader, probeVertexDescriptor) == nullptr ||
+				shaderCache->GetPixelShader(*shader, probePixelDescriptor) == nullptr) {
+				vertexDescriptor &= ~landscapeSeams;
+				pixelDescriptor &= ~optionalLightingFlags;
+			}
+		}
+	}
+
 	state->updateShader = true;
 	state->currentShader = shader;
+	globals::features::reverseZ.SetSkinnedGeometry(false);
 
 	state->currentVertexDescriptor = vertexDescriptor;
 	state->currentPixelDescriptor = pixelDescriptor;
@@ -175,12 +233,31 @@ bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertex
 	NormalizeLegacyUtilityDescriptors(*shader, state->modifiedVertexDescriptor, state->modifiedPixelDescriptor);
 	state->ModifyShaderLookup(*shader, state->modifiedVertexDescriptor, state->modifiedPixelDescriptor);
 
+	constexpr auto reflectionsFlag = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Reflections);
+	constexpr auto deferredFlag = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Deferred);
+	if (shader->shaderType.get() == RE::BSShader::Type::Lighting && !skipPixelShader &&
+		(state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0 &&
+		(state->modifiedPixelDescriptor & deferredFlag) == 0 &&
+		shaderCache->IsEnabled() && state->ShaderEnabled(RE::BSShader::Type::Lighting) &&
+		shaderCache->FindPixelShader(*shader, state->modifiedPixelDescriptor | reflectionsFlag) != nullptr) {
+		state->modifiedPixelDescriptor |= reflectionsFlag;
+	}
+
 	// Only check against non-shader bits
-	state->permutationData.PixelShaderDescriptor &= ~state->modifiedPixelDescriptor;
+	state->permutationData.PixelShaderDescriptor = Util::ShaderDescriptor::UploadedPixelDescriptor(state->permutationData.PixelShaderDescriptor, state->modifiedPixelDescriptor, State::GetRuntimePixelBits(*shader));
+
+	state->customVertexShader = nullptr;
+	state->customPixelShader = nullptr;
+	const bool pinnedToFarPlane = type == RE::BSShader::Type::Sky ||
+	                              (type == RE::BSShader::Type::Effect && (vertexDescriptor & static_cast<uint32_t>(SIE::ShaderCache::EffectShaderFlags::SkyObject)) != 0);
+	if (pinnedToFarPlane && globals::features::reverseZ.IsActive() &&
+		(!state->ShaderEnabled(type) || !shaderCache->GetVertexShader(*shader, state->modifiedVertexDescriptor)))
+		return false;
 
 	bool shaderFound = func(shader, vertexDescriptor, pixelDescriptor, skipPixelShader);
 
-	if (!shaderFound && shader->shaderType.get() != RE::BSShader::Type::Effect) {
+	if (!shaderFound && shaderCache->IsEnabled() && type > 0 && type < RE::BSShader::Type::Total &&
+		state->enabledClasses[type - 1] && type != RE::BSShader::Type::Effect) {
 		RE::BSGraphics::VertexShader* vertexShader = shaderCache->GetVertexShader(*shader, state->modifiedVertexDescriptor);
 		RE::BSGraphics::PixelShader* pixelShader = shaderCache->GetPixelShader(*shader, state->modifiedPixelDescriptor);
 		if (vertexShader == nullptr || (!skipPixelShader && pixelShader == nullptr)) {
@@ -188,12 +265,14 @@ bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertex
 		} else {
 			state->settingCustomShader = true;
 			globals::d3d::context->VSSetShader(reinterpret_cast<ID3D11VertexShader*>(vertexShader->shader), NULL, NULL);
+			state->customVertexShader = vertexShader;
 			*globals::game::currentVertexShader = vertexShader;
 			globals::game::stateUpdateFlags->set(RE::BSGraphics::DIRTY_VERTEX_DESC);
 			if (skipPixelShader) {
 				pixelShader = nullptr;
 			}
 			*globals::game::currentPixelShader = pixelShader;
+			state->customPixelShader = pixelShader;
 			if (pixelShader)
 				globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(pixelShader->shader), NULL, NULL);
 			state->settingCustomShader = false;
@@ -204,6 +283,11 @@ bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertex
 	state->lastModifiedVertexDescriptor = state->modifiedVertexDescriptor;
 	state->lastModifiedPixelDescriptor = state->modifiedPixelDescriptor;
 
+	if (type == RE::BSShader::Type::Grass)
+		VanillaBinding::BindGrassResources();
+
+	state->BeginLightingVariants(shader, skipPixelShader, shaderFound);
+
 	return shaderFound;
 }
 
@@ -213,8 +297,12 @@ namespace LightingExtensions
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
-			globals::state->UpdateLightingShaderPermutation(pass);
+			globals::state->UpdateLightingShaderPermutation(shader, pass);
 			func(shader, pass, renderFlags);
+			globals::state->UpdateLightingVariant(pass);
+			globals::features::reverseZ.SetSkinnedGeometry(pass->geometry && pass->geometry->GetGeometryRuntimeData().skinInstance != nullptr);
+			if (globals::features::nightEye.loaded)
+				globals::features::nightEye.SetupGeometry(pass);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -227,8 +315,22 @@ namespace EffectExtensions
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
 			func(shader, pass, renderFlags);
+			if (globals::state->currentVertexDescriptor & static_cast<uint32_t>(SIE::ShaderCache::EffectShaderFlags::SkyObject))
+				globals::features::reverseZ.ClearSkyDepthBias();
+			globals::features::reverseZ.SetSkinnedGeometry(pass->geometry && pass->geometry->GetGeometryRuntimeData().skinInstance != nullptr);
 			ExternalEmittance::UpdatePermutation(pass);
 			globals::state->permutationData.EffectRadius = pass->geometry->worldBound.radius;
+			constexpr auto placedEffect = static_cast<uint32_t>(State::ExtraShaderDescriptors::PlacedEffect);
+			constexpr auto placedFire = static_cast<uint32_t>(State::ExtraShaderDescriptors::PlacedFire);
+			globals::state->permutationData.ExtraShaderDescriptor &= ~(placedEffect | placedFire);
+			const auto* reference = pass->geometry->GetUserData();
+			const auto* base = reference ? reference->GetBaseObject() : nullptr;
+			if (base && (base->Is(RE::FormType::MovableStatic) || base->Is(RE::FormType::Static)))
+				globals::state->permutationData.ExtraShaderDescriptor |= placedEffect;
+			if (base && globals::features::particleSim.IsGradedFire(base->GetFormID()))
+				globals::state->permutationData.ExtraShaderDescriptor |= placedFire;
+			if (globals::features::nightEye.loaded)
+				globals::features::nightEye.SetupGeometry(pass);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -241,9 +343,9 @@ namespace SkyExtensions
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
 			globals::state->UpdateSkyShaderPermutation(pass);
-			if (globals::features::effects11.loaded)
-				globals::features::effects11.ModifySky(pass);
+			VanillaBinding::BindSkyResources(pass);
 			func(shader, pass, renderFlags);
+			globals::features::reverseZ.ClearSkyDepthBias();
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -260,6 +362,7 @@ namespace GrassExtensions
 			auto* lightingProperty = *reinterpret_cast<RE::BSLightingShaderProperty**>(lightingPropertyAddress);
 
 			RE::BSLightingShaderProperty* grassProperty = func(property);
+			globals::features::truePBR.SetupGrassMaterial(lightingProperty, grassProperty);
 
 			if (lightingProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kEffectLighting)) {
 				grassProperty->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kEffectLighting, true);
@@ -274,18 +377,37 @@ namespace GrassExtensions
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
+			// Grass Optimizations' setup replaces this for its buckets, and covered shapes draw nothing.
+			if (globals::features::grassOptimizations.SetupGrassPass(shader, pass) != GrassOptimizations::GrassPassSetup::kNative)
+				return;
+
 			func(shader, pass, renderFlags);
 			LegacyGraphicsCompatibility::BindLegacyGrassPerGeometryToPixelShader();
 
 			auto state = globals::state;
 
-			state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::GrassSphereNormal);
+			// A grass pixel shader from a pre-1.7.99 Shaders.bsa lacks the full PerGeometry group, so bind the vertex shader's group instead.
+			if (state->customPixelShader && !LegacyGraphicsCompatibility::IsLegacyVersion()) {
+				const auto level = RE::BSGraphics::ConstantGroupLevel::PerGeometry;
+				REX::W32::D3D11_BUFFER_DESC desc{};
 
-			if (auto* shaderProperty = static_cast<RE::BSShaderProperty*>(pass->geometry->GetGeometryRuntimeData().shaderProperty.get())) {
-				if (shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kEffectLighting)) {
-					state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::GrassSphereNormal);
+				if (auto* pixelBuffer = globals::game::shadowState->GetPSConstantGroup(level).buffer)
+					pixelBuffer->GetDesc(&desc);
+
+				if (desc.byteWidth < 0x160) {
+					auto* buffer = reinterpret_cast<ID3D11Buffer*>(globals::game::shadowState->GetVSConstantGroup(level).buffer);
+					globals::d3d::context->PSSetConstantBuffers(static_cast<UINT>(level), 1, &buffer);
 				}
 			}
+
+			const auto* shaderProperty = static_cast<RE::BSShaderProperty*>(pass->geometry->GetGeometryRuntimeData().shaderProperty.get());
+			// TruePBR marks converted grass properties with kMenuScreen.
+			state->SetGrassFlags(shaderProperty && shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kEffectLighting),
+				shaderProperty && shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMenuScreen));
+			// native groups carry no scaled bound
+			state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::SnowInactive);
+
+			state->permutationData.GrassCanopyHeight = GrassLighting::GetCanopyHeight(pass->geometry->AsTriShape());
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -303,7 +425,7 @@ namespace WaterBlendHistory
 			const float clearColor[4] = { 0.f, 0.f, 0.f, 0.f };
 			const auto target = renderTargets[1];
 			globals::d3d::context->ClearRenderTargetView(
-				globals::game::renderer->GetRuntimeData().renderTargets[target].RTV,
+				REX::W32::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[target].RTV),
 				clearColor);
 
 			func(imageSpaceShader, shape, param);
@@ -315,14 +437,65 @@ namespace WaterBlendHistory
 
 namespace WeatherExtensions
 {
+	void DetachRetiredPrecipitation(const RE::NiPointer<RE::BSGeometry>& geometry, const RE::Precipitation* precipitation)
+	{
+		if (!geometry || (precipitation && (geometry == precipitation->currentPrecip || geometry == precipitation->lastPrecip)))
+			return;
+		if (auto* parent = geometry->parent) {
+			parent->DetachChild(geometry.get());
+			logger::warn("[Precipitation] Detached retired geometry {:X} from parent {:X}",
+				reinterpret_cast<std::uintptr_t>(geometry.get()), reinterpret_cast<std::uintptr_t>(parent));
+		}
+	}
+
+	struct Precipitation_Restore
+	{
+		static void thunk(RE::NiPointer<RE::BSGeometry>* geometry, RE::BGSShaderParticleGeometryData* data, float* cubeSize, float* density)
+		{
+			const auto previous = *geometry;
+			func(geometry, data, cubeSize, density);
+			if (previous != *geometry) {
+				auto* sky = RE::Sky::GetSingleton();
+				DetachRetiredPrecipitation(previous, sky ? sky->precip : nullptr);
+			}
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	struct Sky_UpdateColors
 	{
 		static void thunk(RE::Sky* sky, float a_delta)
 		{
 			func(sky, a_delta);
+			globals::features::volumetricLighting.BeginSkyUpdate();
+			// Moonlight colours feed Effects11's grading; the dim must follow it, as its colour filter lifts zero
+			globals::features::skySync.ApplyMoonlightColors(sky);
+			globals::features::volumetricLighting.DetectNightRenderData();
+			globals::features::skySync.AddFlashAmbient(sky);
 			if (globals::features::effects11.loaded)
 				globals::features::effects11.OnSkyUpdateColors(sky);
+			const RE::NiColor undimmedSunlight = sky->skyColor[RE::TESWeather::ColorTypes::kSunlight];
 			globals::features::skySync.OnSkyUpdateColors(sky);
+			globals::features::proceduralNightSky.ApplyAuroraSunlight(sky, undimmedSunlight);
+			if (globals::features::effects11.loaded)
+				globals::features::effects11.FinishSkyUpdateColors(sky);
+			if (globals::features::volumetricLighting.loaded)
+				globals::features::volumetricLighting.ApplyGodRaySettings();
+			globals::features::interiorSun.OnSkyUpdateColors();
+			globals::features::volumetricLighting.FinishSkyUpdate(sky);
+			if (globals::features::extendedHorizon.loaded)
+				globals::features::extendedHorizon.OnSkyUpdate();
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct Sky_UpdateWeather
+	{
+		static void thunk(RE::Sky* sky)
+		{
+			WeatherTransition::BeforeUpdate(sky);
+			func(sky);
+			WeatherTransition::AfterUpdate(sky);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -338,10 +511,13 @@ namespace WeatherExtensions
 					// compound on every call Sky has not recomputed colors for.
 					Effects11::DirectionalAmbientColors overridden = DirectionalAmbientColors;
 					globals::features::effects11.OverrideAmbientLighting(overridden);
+					if (auto* sky = globals::game::sky; sky && &DirectionalAmbientColors.directionalAmbientColors[0][0] == &sky->directionalAmbientColors[0][0])
+						globals::features::effects11.BlendGradedAmbient(sky, overridden);
 					func(overridden, AmbientSpecularTint, AmbientSpecularFresnel);
 					return;
 				}
 			}
+
 			func(DirectionalAmbientColors, AmbientSpecularTint, AmbientSpecularFresnel);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -354,12 +530,47 @@ namespace PostProcessingExtensions
 	{
 		static void thunk(RE::ImageSpaceManager* a1, RE::ImageSpaceEffect* a2, uint32_t a3, uint32_t a4, RE::ImageSpaceShaderParam* a5)
 		{
-			if (!globals::state->IsMainOrLoadingMenuOpen() &&
-				globals::state->HandlePostProcessing(
-					static_cast<RE::RENDER_TARGET>(a3),
-					static_cast<RE::RENDER_TARGET>(a4)))
+			auto* state = globals::state;
+			const auto input = static_cast<RE::RENDER_TARGET>(a3);
+			const auto output = static_cast<RE::RENDER_TARGET>(a4);
+
+			const bool renderToUI = state->permutationData.RenderToUI;
+
+			// Effects11 replaces the pass outright; when it does, the vanilla call is skipped
+			// and HandlePostProcessing fixes up the render-target state the pass would have set.
+			// Night Eye grades later, before the interface (NightEye::DrawBeforeInterface).
+			if (!renderToUI)
+				globals::features::exponentialHeightFog.GradeMapWeather(input);
+			if (state->HandlePostProcessing(input, output)) {
+				auto& neuralRendering = globals::features::neuralRendering;
+				if (neuralRendering.loaded) {
+					// The vanilla pass did not run, so there is no ISHDR exposure/grading to replicate.
+					neuralRendering.CaptureDisplayTransform(nullptr);
+					// Effects11 already wrote its finished, tonemapped frame into `output`.
+					neuralRendering.ApplyFinishedImage(output);
+				}
 				return;
-			func(a1, a2, a3, a4, a5);
+			}
+
+			auto& postProcessing = globals::features::postProcessing;
+			const bool previousFallback = state->IsPostProcessingFallback();
+			const auto fallback = postProcessing.loaded ? postProcessing.PreProcess(input) : std::nullopt;
+			state->SetPostProcessingFallback(fallback.has_value());
+			// On failure the scene is still in its original target. Refraction may
+			// have routed it through kMAIN_COPY independently of the hook input.
+			const auto source = fallback && *fallback != output ? static_cast<uint32_t>(*fallback) : a3;
+			func(a1, a2, source, a4, a5);
+			if (renderToUI)
+				state->SetPostProcessingFallback(previousFallback);
+
+			// Capture vanilla grading for next frame's Neural Rendering proxy.
+			auto& neuralRendering = globals::features::neuralRendering;
+			if (neuralRendering.loaded)
+				neuralRendering.CaptureDisplayTransform(a5);
+
+			// Neural Rendering consumes the finished output after either vanilla or Post Processing tone mapping.
+			if (neuralRendering.loaded)
+				neuralRendering.ApplyFinishedImage(output);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -368,19 +579,154 @@ namespace PostProcessingExtensions
 	{
 		static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags)
 		{
+			// Snow and rain follow the shared wind (Wind page): they surge along it with the gust (Precipitation Gust) and turn
+			// with the storm wind shifts. Precipitation is drawn from a wrapping cube whose scroll offset the engine integrates
+			// on the CPU from its own wind before this call, so the difference (our wind minus the engine's, plus the gust push)
+			// is integrated here and added on top, with its per-frame step on the frame velocity (the rain streak direction).
+			// Both are put back after the draw.
+			RE::BSParticleShaderCubeEmitter* cube = nullptr;
+			RE::NiPoint3 savedComposite{}, savedFrameVelocity{};
+			const float gustSetting = globals::features::wind.GetPrecipitationGust();
+			const bool shifts = globals::features::wind.ShiftsActive();
+			const bool active = gustSetting > 0.0f || shifts;
+			// Once an offset has built up it stays applied when both settings are turned off (only its growth stops), so the
+			// snow and rain pattern does not jump. Before any offset exists, nothing runs while both are off.
+			static bool hasOffset = false;
+			if ((active || hasOffset) && !REL::Module::IsVR() && Pass && Pass->shaderProperty) {
+				if (const auto* property = netimmerse_cast<RE::BSParticleShaderProperty*>(Pass->shaderProperty)) {
+					auto* candidate = property->particleEmitter;
+					// Only the engine's snow and rain emitter classes (both derive from BSParticleShaderCubeEmitter, whose layout the
+					// fields below are read from), each with its own type tag.
+					static const std::uintptr_t snowVtable = RE::VTABLE_BSParticleShaderSnowEmitter[0].address();
+					static const std::uintptr_t rainVtable = RE::VTABLE_BSParticleShaderRainEmitter[0].address();
+					const auto vtable = candidate ? *reinterpret_cast<const std::uintptr_t*>(candidate) : 0;
+					if (candidate && ((vtable == snowVtable && candidate->emitterType == RE::BSParticleShaderEmitter::EMITTER_TYPE::kSnow) ||
+										 (vtable == rainVtable && candidate->emitterType == RE::BSParticleShaderEmitter::EMITTER_TYPE::kRain))) {
+						cube = static_cast<RE::BSParticleShaderCubeEmitter*>(candidate);
+						constexpr double kPrecipGustSpeed = 1500.0;  // world units per second at a full gust and setting 1
+						// One step per frame and emitter type, in game time (0 while paused).
+						static std::uint32_t lastFrame[2] = { UINT32_MAX, UINT32_MAX };
+						static double step[2][2]{};   // this frame's added displacement per type, x and y
+						static double extra[2][2]{};  // integrated added displacement per type, x and y
+						const auto frame = globals::state->frameCount;
+						const int type = candidate->emitterType == RE::BSParticleShaderEmitter::EMITTER_TYPE::kRain ? 1 : 0;
+						const double cubeSize = std::max(static_cast<double>(cube->cubeSize), 1.0);
+						if (frame != lastFrame[type]) {
+							lastFrame[type] = frame;
+							// CS's pause-aware clock, so snow and rain stop in menus, the console and the map like the engine's own.
+							static double lastTime[2] = { -1.0, -1.0 };
+							const double now = globals::state ? static_cast<double>(globals::state->timer) : 0.0;
+							const double dt = lastTime[type] < 0.0 ? 0.0 : std::clamp(now - lastTime[type], 0.0, 0.1);
+							lastTime[type] = now;
+							const auto& wind = Wind::Get();
+							// Shift: the engine's own horizontal wind for this emitter, turned by the shift angle and scaled by the
+							// shift speed, minus the engine's wind. With no shift this is zero.
+							double vx = 0.0, vy = 0.0;
+							if (shifts) {
+								const double wx = cube->windVelocity.x, wy = cube->windVelocity.y;
+								const double c = std::cos(wind.rawAngleOffset), sn = std::sin(wind.rawAngleOffset);
+								const double scale = wind.rawSpeedScale;
+								vx = (wx * c - wy * sn) * scale - wx;
+								vy = (wx * sn + wy * c) * scale - wy;
+							}
+							// Gated by the weather's wind speed, so still snow and windless drizzle stay calm: snow fades in from
+							// 0.3 to 0.6 (the shifts' snow gate), rain from a lower 0.1 to 0.3 (rain is pushed in moderate wind too).
+							const double lo = type == 1 ? 0.1 : 0.3, hi = type == 1 ? 0.3 : 0.6;
+							const double t = std::clamp((wind.baseSpeed - lo) / (hi - lo), 0.0, 1.0);
+							const double gate = t * t * (3.0 - 2.0 * t);
+							const double push = gustSetting * gate * std::clamp(Wind::GetCameraGust(), 0.0f, 1.0f) * kPrecipGustSpeed;
+							vx += wind.rawDirection.x * push;
+							vy += wind.rawDirection.y * push;
+							if (!std::isfinite(vx) || !std::isfinite(vy) || !active)
+								vx = vy = 0.0;  // with both settings off, keep the built-up offset but add nothing to it
+							else
+								hasOffset = true;
+							step[type][0] = vx * dt;
+							step[type][1] = vy * dt;
+							// Kept unwrapped: two emitters of a type (outgoing and incoming weather) can share it with different cube
+							// sizes, and wrapped() below wraps per draw with that draw's own cube size.
+							extra[type][0] += step[type][0];
+							extra[type][1] += step[type][1];
+						}
+						// The shader wraps each axis with a signed fmod over the cube size, so the added offset must keep the
+						// sign of the engine's offset on that axis; shifting by whole cubes is invisible.
+						const auto wrapped = [cubeSize](double a_extra, float a_engine) {
+							double e = std::fmod(a_extra, cubeSize);
+							if (e < 0.0)
+								e += cubeSize;
+							return static_cast<float>(a_engine < 0.0f ? e - cubeSize : e);
+						};
+						savedComposite = cube->compositeOffsetVector;
+						savedFrameVelocity = cube->frameVelocityVector;
+						cube->compositeOffsetVector.x += wrapped(extra[type][0], savedComposite.x);
+						cube->compositeOffsetVector.y += wrapped(extra[type][1], savedComposite.y);
+						cube->frameVelocityVector.x += static_cast<float>(step[type][0]);
+						cube->frameVelocityVector.y += static_cast<float>(step[type][1]);
+					}
+				}
+			}
+			// Real Rain's drops fall by themselves, so its rain leaves out the engine's own fall.
+			auto& realRain = globals::features::realRain;
+			auto* fallingRain = realRain.loaded && realRain.IsRefractiveRainPass() ? RealRain::GetRainEmitter(Pass) : nullptr;
+			const float savedCompositeZ = fallingRain ? fallingRain->compositeOffsetVector.z : 0.0f;
+			if (fallingRain)
+				fallingRain->compositeOffsetVector.z -= fallingRain->offsetVector.z;
 			func(This, Pass, RenderFlags);
-			if (globals::features::effects11.loaded)
-				globals::features::effects11.ModifyParticle(Pass);
+			if (fallingRain)
+				fallingRain->compositeOffsetVector.z = savedCompositeZ;
+			if (cube) {
+				cube->compositeOffsetVector = savedComposite;
+				cube->frameVelocityVector = savedFrameVelocity;
+			}
+			if (realRain.loaded)
+				realRain.ModifyParticle(Pass);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct BSParticleShader_RestoreGeometry
+	{
+		static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags)
+		{
+			// Before the engine restores its state, while the rain draw's targets and occlusion map are still bound
+			if (globals::features::realRain.loaded) {
+				globals::features::realRain.DrawDropCopies();
+				globals::features::realRain.DrawRainLayers();
+				globals::features::realRain.RestoreParticleResources();
+			}
+			func(This, Pass, RenderFlags);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 }
 
+// DXGI rejects ResizeBuffers while any view of the back buffer is alive, leaving the old buffers in place.
+struct IDXGISwapChain_ResizeBuffers
+{
+	static HRESULT WINAPI thunk(IDXGISwapChain* This, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
+	{
+		BackgroundBlur::ReleaseSourceCache();
+
+		const HRESULT hr = func(This, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+		if (FAILED(hr)) {
+			logger::warn("IDXGISwapChain::ResizeBuffers({}x{}) failed (HRESULT: 0x{:08X})", Width, Height, static_cast<uint32_t>(hr));
+		} else {
+			DXGI_SWAP_CHAIN_DESC desc{};
+			This->GetDesc(&desc);
+			logger::info("Swap chain resized to {}x{}", desc.BufferDesc.Width, desc.BufferDesc.Height);
+		}
+
+		return hr;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
 struct IDXGISwapChain_Present
 {
 	static HRESULT WINAPI thunk(IDXGISwapChain* This, UINT SyncInterval, UINT Flags)
 	{
-		globals::state->Reset();
+		// Nsight Perf passes span one frame's rendering: ended before the overlay and Present, begun after.
+		NvPerf::OnPresentBegin();
 
 		HRESULT retval = globals::features::hdrDisplay.HandleSwapChainPresent(
 			This,
@@ -390,7 +736,11 @@ struct IDXGISwapChain_Present
 				return func(swapChain, syncInterval, presentFlags);
 			});
 
-		globals::features::screenshotFeature.ProcessCaptureRequest();
+		globals::state->Reset();
+
+		FrameRecorder::OnPresentEnd();
+
+		NvPerf::OnPresentEnd();
 
 		TracyD3D11Collect(globals::state->tracyCtx);
 
@@ -459,8 +809,13 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
+	// Tree Instancing holds a captured tree pass's commit back; the pass commits when it is replayed
+	if (!isCompute && globals::features::treeInstancing.IsHoldingStateCommit())
+		return;
 	func(isCompute);
-	globals::state->Draw();
+	globals::state->Draw(isCompute);
+	if (!isCompute)
+		VanillaBinding::BindDrawResources();
 }
 
 struct ID3D11Device_CreateVertexShader
@@ -503,6 +858,19 @@ struct ID3D11Device_CreateSamplerState
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
+/** @brief Nulls the output buffer on failure like the native runtime; RenderDoc leaves it untouched and the game uses it unchecked (e.g. zero-triangle skin partitions). */
+struct ID3D11Device_CreateBuffer
+{
+	static HRESULT STDMETHODCALLTYPE thunk(ID3D11Device* This, const D3D11_BUFFER_DESC* pDesc, const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Buffer** ppBuffer)
+	{
+		const HRESULT hr = func(This, pDesc, pInitialData, ppBuffer);
+		if (FAILED(hr) && ppBuffer)
+			*ppBuffer = nullptr;
+		return hr;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
 struct BSShaderRenderTargets_Create
 {
 	/**
@@ -517,12 +885,49 @@ struct BSShaderRenderTargets_Create
 	static void thunk()
 	{
 		Util::SetGameSettingValue<std::int32_t>("iNumFocusShadow:Display", iNumFocusShadow, 0);
+		if (globals::features::hdrDisplay.loaded)
+			globals::features::hdrDisplay.PreCreateRenderTargets();
 		func();
 		globals::ReInit();
+		globals::features::reverseZ.SetupDepthTargets();
 		globals::state->Setup();
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
+
+struct BSInputDeviceManager_BeforeInputPoll
+{
+	/** @brief Invokes loaded features before polling engine input devices, then forwards to the engine. */
+	static void thunk(RE::BSInputDeviceManager* a_this, float a_secsSinceLastFrame)
+	{
+		Feature::ForEachLoadedFeature("OnBeforeInputPoll", [](Feature* feature) { feature->OnBeforeInputPoll(); });
+		func(a_this, a_secsSinceLastFrame);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+bool Hooks::InstallBeforeInputPoll()
+{
+	if (BSInputDeviceManager_BeforeInputPoll::func.address())
+		return true;
+	logger::info("Hooking BSInputDeviceManager::PollInputDevices entry");
+	stl::detour_thunk<BSInputDeviceManager_BeforeInputPoll>(REL::RelocationID(67315, 68617));
+	return BSInputDeviceManager_BeforeInputPoll::func.address() != 0;
+}
+
+/** @brief Whether the input event chain holds a mouse wheel button event. */
+static bool HasMouseWheelEvent(const RE::InputEvent* a_event)
+{
+	for (; a_event; a_event = a_event->next) {
+		const auto* button = a_event->AsButtonEvent();
+		if (button && button->GetDevice() == RE::INPUT_DEVICE::kMouse) {
+			const auto code = button->GetIDCode();
+			if (code == RE::BSWin32MouseDevice::Key::kWheelUp || code == RE::BSWin32MouseDevice::Key::kWheelDown)
+				return true;
+		}
+	}
+	return false;
+}
 
 struct BSInputDeviceManager_PollInputDevices
 {
@@ -538,7 +943,7 @@ struct BSInputDeviceManager_PollInputDevices
 
 		if (a_events) {
 			if (auto* inputManager = RE::BSInputDeviceManager::GetSingleton()) {
-				if (const auto* mouse = inputManager->GetMouse())
+				if (const auto* mouse = inputManager->GetMouse(); mouse && HasMouseWheelEvent(*a_events))
 					menu->RecordDirectInputWheelDelta(mouse->GetRuntimeData().dInputNextState.z);
 			}
 			menu->ProcessInputEvents(a_events);
@@ -551,28 +956,87 @@ struct BSInputDeviceManager_PollInputDevices
 			}
 		}
 
-		if (blockedDevice && menu->ShouldSwallowInput()) {  //the menu is open, eat all keypresses
-			// During active flying preview, let input reach the game for movement/camera
-			if (menu->IsPreviewFlying()) {
-				func(a_dispatcher, a_events);
-				return;
+		if (a_events && menu->IsRebindingToggleKey()) {
+			for (auto it = *a_events; it; it = it->next) {
+				if (it->GetDevice() == RE::INPUT_DEVICES::INPUT_DEVICE::kKeyboard) {
+					constexpr RE::InputEvent* const dummy[] = { nullptr };
+					func(a_dispatcher, dummy);
+					return;
+				}
 			}
+		}
+
+		// The menu is open, eat all keypresses; during active flying preview, let input reach the game for movement/camera
+		if (blockedDevice && menu->ShouldSwallowInput() && !menu->IsPreviewFlying()) {
 			constexpr RE::InputEvent* const dummy[] = { nullptr };
 			func(a_dispatcher, dummy);
 			return;
 		}
 
 		func(a_dispatcher, a_events);
+		globals::features::screenshotFeature.SuppressVanillaMultiScreenshot();
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
 namespace Hooks
 {
+	template <int N>
+	struct BSBatchRenderer_RenderPassImmediately
+	{
+		static void thunk(RE::BSRenderPass* pass, uint32_t technique, bool alphaTest, uint32_t renderFlags)
+		{
+			if (globals::shaderCache->IsEnabled() && Feature::ShouldSkipRenderPassForFeatures(pass))
+				return;
+			func(pass, technique, alphaTest, renderFlags);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	// AE inlines the persistent pass loop. Only hook an unambiguous draw.
+	static std::uintptr_t FindPersistentPassListDrawCall()
+	{
+		constexpr std::size_t scanBytes = 0x200;
+		constexpr std::size_t callSize = 5;
+		const auto function = REL::RelocationID(100840, 107630).address();
+		const auto target = REL::RelocationID(100854, 107644).address();
+
+		std::uintptr_t found = 0;
+		for (auto site = function; site + callSize <= function + scanBytes; ++site) {
+			if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8)
+				continue;
+			if (site + callSize + *reinterpret_cast<const std::int32_t*>(site + 1) != target)
+				continue;
+			if (found)
+				return 0;
+			found = site;
+		}
+		return found;
+	}
+
+	static void InstallRenderPassHooks()
+	{
+		logger::info("Hooking BSBatchRenderer::RenderPassImmediately");
+		// Terrain Blending and Interior Sun wrap the second call site later.
+		stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately<1>>(REL::RelocationID(100877, 107673).address() + REL::Relocate(0x1E5, 0x1EE));
+		stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately<2>>(REL::RelocationID(100852, 107642).address() + REL::Relocate(0x29E, 0x28F));
+		stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately<3>>(REL::RelocationID(100871, 107667).address() + REL::Relocate(0xEE, 0xED));
+		if (REL::Module::IsAE()) {
+			if (const auto persistentPassCall = FindPersistentPassListDrawCall(); persistentPassCall && SKSE::GetTrampoline().free_size() >= 14)
+				stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately<4>>(persistentPassCall);
+			else
+				logger::warn("Persistent pass list hook not installed; alpha groups bypass pass skipping and particle light detection");
+		}
+	}
+
 	struct BSGraphics_Renderer_Init_InitD3D
 	{
 		static void thunk()
 		{
+			// Detour the pre-call Present so plugins hooking it during this call run before our HDR composite.
+			const auto swapChain = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().renderWindows->swapChain;
+			const auto originalPresent = (*reinterpret_cast<std::uintptr_t**>(swapChain))[8];
+
 			logger::info("Calling original Init3D");
 
 			func();
@@ -581,10 +1045,11 @@ namespace Hooks
 			globals::ReInit();
 
 			logger::info("Detouring virtual function tables");
+			stl::detour_vfunc<13, IDXGISwapChain_ResizeBuffers>(globals::d3d::swapChain);
 			// InstallSwapChainPresentHooks installs SwapChainPresentBottom (suppression) and OMSetBlendState first.
-			// IDXGISwapChain_Present is installed last so it sits at the top of the Detours chain and fires first.
-			HDRDisplay::InstallSwapChainPresentHooks(globals::d3d::swapChain);
-			stl::detour_vfunc<8, IDXGISwapChain_Present>(globals::d3d::swapChain);
+			// IDXGISwapChain_Present is installed last so it sits above SwapChainPresentBottom and fires first of the two.
+			HDRDisplay::InstallSwapChainPresentHooks(globals::d3d::swapChain, originalPresent);
+			stl::detour_vfunc<8, IDXGISwapChain_Present>(globals::d3d::swapChain, originalPresent);
 
 			auto shaderCache = globals::shaderCache;
 			if (shaderCache->IsDump()) {
@@ -593,6 +1058,9 @@ namespace Hooks
 			}
 
 			stl::detour_vfunc<23, ID3D11Device_CreateSamplerState>(globals::d3d::device);
+
+			if (RenderDoc::IsLoaded())
+				stl::detour_vfunc<3, ID3D11Device_CreateBuffer>(globals::d3d::device);
 
 			globals::InstallD3DHooks(globals::d3d::context);
 
@@ -629,13 +1097,16 @@ namespace Hooks
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
-	// Disable scene TAA for the duration of the menu interface render, then restore it.
+	// The loading model uses the engine's jitter and temporal resolve before the menu text is drawn.
 	struct MenuManagerDrawInterfaceStart
 	{
 		static void thunk(int64_t a1)
 		{
+			// Loading screens can render the UI without a world or shadow pass.
+			globals::state->DispatchSceneTransitions();
 			const bool temporal = Util::GetTemporal();
-			Util::SetTemporal(false);
+			globals::state->UpdateSharedData(false, false);
+			Util::SetTemporal(temporal && globals::state->isLoadingMenuOpen);
 			func(a1);
 			Util::SetTemporal(temporal);
 		}
@@ -758,15 +1229,14 @@ namespace Hooks
 				if (shaderCache->IsEnabled()) {
 					auto currentShader = state->currentShader;
 					auto type = currentShader->shaderType.get();
-					if (type > 0 && type < RE::BSShader::Type::Total) {
-						if (state->enabledClasses[type - 1]) {
-							RE::BSGraphics::VertexShader* vertexShader = shaderCache->GetVertexShader(*currentShader, state->modifiedVertexDescriptor);
-							if (vertexShader) {
-								globals::d3d::context->VSSetShader(reinterpret_cast<ID3D11VertexShader*>(vertexShader->shader), NULL, NULL);
-								*globals::game::currentVertexShader = a_vertexShader;
-								globals::game::stateUpdateFlags->set(RE::BSGraphics::DIRTY_VERTEX_DESC);
-								return;
-							}
+					if (state->ShaderEnabled(type)) {
+						RE::BSGraphics::VertexShader* vertexShader = shaderCache->GetVertexShader(*currentShader, state->modifiedVertexDescriptor);
+						if (vertexShader) {
+							globals::d3d::context->VSSetShader(reinterpret_cast<ID3D11VertexShader*>(vertexShader->shader), NULL, NULL);
+							state->customVertexShader = vertexShader;
+							*globals::game::currentVertexShader = a_vertexShader;
+							globals::game::stateUpdateFlags->set(RE::BSGraphics::DIRTY_VERTEX_DESC);
+							return;
 						}
 					}
 				}
@@ -774,6 +1244,7 @@ namespace Hooks
 
 			globals::game::stateUpdateFlags->set(RE::BSGraphics::DIRTY_VERTEX_DESC);
 
+			state->customVertexShader = nullptr;
 			*globals::game::currentVertexShader = a_vertexShader;
 			globals::d3d::context->VSSetShader(reinterpret_cast<ID3D11VertexShader*>(a_vertexShader->shader), NULL, NULL);
 		}
@@ -791,20 +1262,20 @@ namespace Hooks
 				if (shaderCache->IsEnabled()) {
 					auto currentShader = state->currentShader;
 					auto type = currentShader->shaderType.get();
-					if (type > 0 && type < RE::BSShader::Type::Total) {
-						if (state->enabledClasses[type - 1]) {
-							RE::BSGraphics::PixelShader* pixelShader = shaderCache->GetPixelShader(*currentShader, state->modifiedPixelDescriptor);
-							if (pixelShader) {
-								globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(pixelShader->shader), NULL, NULL);
-								*globals::game::currentPixelShader = a_pixelShader;
-								return;
-							}
+					if (state->ShaderEnabled(type)) {
+						RE::BSGraphics::PixelShader* pixelShader = shaderCache->GetPixelShader(*currentShader, state->modifiedPixelDescriptor);
+						if (pixelShader) {
+							globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(pixelShader->shader), NULL, NULL);
+							state->customPixelShader = pixelShader;
+							*globals::game::currentPixelShader = a_pixelShader;
+							return;
 						}
 					}
 				}
 			}
 
 			*globals::game::currentPixelShader = a_pixelShader;
+			state->customPixelShader = nullptr;
 
 			if (a_pixelShader)
 				globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(a_pixelShader->shader), NULL, NULL);
@@ -874,6 +1345,92 @@ namespace Hooks
 	};
 #endif
 
+	struct BSAccumProcess_RegisterObject
+	{
+		static uint64_t thunk(RE::BSGraphics::BSShaderAccumulator* accum, RE::NiAVObject* object, uint64_t flags)
+		{
+			const auto result = Register(accum, object, flags);
+			SunCascades::Record(object);
+			return result;
+		}
+
+		static uint64_t Register(RE::BSGraphics::BSShaderAccumulator* accum, RE::NiAVObject* object, uint64_t flags)
+		{
+			const auto& interiorSun = globals::features::interiorSun;
+			if (interiorSun.CullsToWindowShafts() && HiZOcclusion::GetPassKind(static_cast<uint32_t>(accum->GetRuntimeData().renderMode)) == HiZOcclusion::kSunShadowPass && interiorSun.IsOutsideWindowShafts(accum->camera, object))
+				return 0;
+
+			auto& hiz = globals::features::hiZOcclusion;
+			if (hiz.loaded && hiz.settings.enableHiZCulling) {
+				const auto renderMode = static_cast<uint32_t>(accum->GetRuntimeData().renderMode);
+				const uint8_t pass = renderMode < 30 ? HiZOcclusion::GetPassKind(renderMode) : 0;
+				const bool collectStats = hiz.IsCollectingStats();
+				if (!collectStats && (pass == 0 || !hiz.CullsRenderMode(renderMode))) {
+					return func(accum, object, flags);
+				}
+
+				auto* geo = netimmerse_cast<RE::BSGeometry*>(object);
+
+				if (!geo || geo->worldBound.radius <= 0.0f) {
+					return func(accum, object, flags);
+				}
+
+				auto* refr = object->GetUserData();
+				if (!refr) {
+					return func(accum, object, flags);
+				}
+
+				if (collectStats)
+					hiz.stats.accumRegisterCalls.fetch_add(1, std::memory_order_relaxed);
+
+				if (renderMode >= 30) {
+					return func(accum, object, flags);
+				}
+
+				if (collectStats)
+					hiz.stats.renderModeCalls[renderMode].fetch_add(1, std::memory_order_relaxed);
+
+				// Opening detection reads the whole sun map, so a caster hidden from the camera still has to close its hole
+				const bool allowCulling = pass != 0 && hiz.CullsRenderMode(renderMode) &&
+				                          !(pass == HiZOcclusion::kSunShadowPass && interiorSun.DrawsIntoSunCascades()) &&
+				                          (pass != HiZOcclusion::kCameraPass || HiZOcclusion::IsMainViewRegistration(renderMode, accum)) &&
+				                          !globals::features::skylighting.inOcclusion &&
+				                          !(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) &&
+				                          !hiz.IsPlayerAttachedGeometry(geo, refr) &&
+				                          !globals::features::lightLimitFix.IsParticleLightEmitter(geo);
+
+				if (allowCulling) {
+					// Initialize the thread-local registration if this thread is calling the hook for the first time
+					[[maybe_unused]] static thread_local bool threadRegistered = [&hiz]() {
+						std::lock_guard<std::mutex> lock(hiz.threadVectorsMutex);
+						hiz.allThreadVectors.push_back(&HiZOcclusion::localPendingGeometry);
+						return true;
+					}();
+
+					// Append to local list with zero thread synchronization
+					HiZOcclusion::localPendingGeometry.push_back({ geo, pass });
+
+					if (pass == HiZOcclusion::kSunShadowPass)
+						hiz.CaptureSunShadowDirection(accum->camera);
+
+					if ((pass == HiZOcclusion::kCameraPass ? hiz.IsGeometryOccluded(geo) : hiz.IsShadowCasterOccluded(geo)) && hiz.IsStillHidden(geo, pass)) {
+						if (collectStats)
+							hiz.stats.earlyCulledCount.fetch_add(1, std::memory_order_relaxed);
+						if (pass == HiZOcclusion::kSunShadowPass) {
+							HiZOcclusion::MarkShadowReceiver(accum, geo);
+						}
+						return 0;
+					}
+					if (pass == HiZOcclusion::kCameraPass && hiz.IsTightBoxHidden(geo))
+						return 0;
+				}
+			}
+
+			return func(accum, object, flags);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	namespace CSShadersSupport
 	{
 		RE::BSImagespaceShader* CurrentlyDispatchedShader = nullptr;
@@ -911,37 +1468,55 @@ namespace Hooks
 				auto state = globals::state;
 				auto shaderCache = globals::shaderCache;
 				auto& vl = globals::features::volumetricLighting;
+				bool isVLGenerate = false;
+				bool isVLRaymarch = false;
 
-				if (state->enabledClasses[RE::BSShader::Type::ImageSpace]) {
+				if (shaderCache->IsEnabled() && state->ShaderEnabled(RE::BSShader::Type::ImageSpace)) {
 					RE::BSImagespaceShader* isShader = CurrentlyDispatchedShader;
 					uint32_t techniqueId = CurrentComputeShaderTechniqueId;
-					if (vl.loaded) {
+					if (vl.loaded || (CurrentlyDispatchedShader == nullptr && globals::features::reverseZ.IsActive())) {
 						if (CurrentlyDispatchedShader == nullptr) {
 							techniqueId = 0;
 							if (CurrentlyDispatchedComputeShader->name == "ISVolumetricLightingGenerateCS"sv) {
 								isShader = vl.GetOrCreateGenerateCS(CurrentlyDispatchedComputeShader);
+								isVLGenerate = true;
+								vl.SetGenerateResources(true);
 							} else if (CurrentlyDispatchedComputeShader->name == "ISVolumetricLightingRaymarchCS"sv) {
-								isShader = vl.GetOrCreateRaymarchCS(CurrentlyDispatchedComputeShader);
+								if (vl.loaded)
+									isShader = vl.GetOrCreateRaymarchCS(CurrentlyDispatchedComputeShader);
+								isVLRaymarch = true;
 							}
 						} else if (CurrentlyDispatchedComputeShader->name == "ISVolumetricLightingBlurHCS"sv) {
 							techniqueId = 0;
 							isShader = vl.GetOrCreateBlurHCS(CurrentlyDispatchedComputeShader);
 							vl.SetDimensionsCB();
-							vl.SetGroupCountsHCS(threadGroupCountX);
+							vl.SetGroupCountsHCS(threadGroupCountX, threadGroupCountY);
 						} else if (CurrentlyDispatchedComputeShader->name == "ISVolumetricLightingBlurVCS"sv) {
 							techniqueId = 0;
 							isShader = vl.GetOrCreateBlurVCS(CurrentlyDispatchedComputeShader);
 							vl.SetDimensionsCB();
-							vl.SetGroupCountsVCS(threadGroupCountY);
+							vl.SetGroupCountsVCS(threadGroupCountX, threadGroupCountY);
 						}
 					}
 					if (isShader != nullptr) {
-						if (auto* computeShader = shaderCache->GetComputeShader(*isShader, techniqueId)) {
+						auto* computeShader = shaderCache->GetComputeShader(*isShader, techniqueId);
+						if (computeShader)
 							shader = computeShader;
-						}
+						if (isVLGenerate)
+							vl.OnGenerateDispatch(computeShader ? isShader : nullptr, threadGroupCountZ);
 					}
 				}
+				// The game's own generate shader can't read reversed depth, so there is no volume until ours has compiled
+				const bool noVolume = !vl.IsVolumeReplaced() && globals::features::reverseZ.IsActive();
+				if (isVLGenerate && noVolume) {
+					vl.SetGenerateResources(false);
+					return;
+				}
+				if (isVLRaymarch && (vl.IsVolumeAccumulated() || noVolume))
+					return;
 				func(renderer, shader, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+				if (isVLGenerate)
+					vl.SetGenerateResources(false);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -1021,6 +1596,8 @@ namespace Hooks
 		logger::info("Hooking BSGraphics::SetDirtyStates");
 		stl::detour_thunk<BSGraphics_SetDirtyStates>(REL::RelocationID(75580, 77386));
 
+		InstallRenderPassHooks();
+
 		logger::info("Hooking BSGraphics::Renderer::InitD3D");
 		stl::write_thunk_call<BSGraphics_Renderer_Init_InitD3D>(REL::RelocationID(75595, 77226).address() + REL::Relocate(0x50, 0x2BC));
 
@@ -1065,7 +1642,9 @@ namespace Hooks
 		stl::write_thunk_call<TESWaterReflections_Update_Actor_GetLOSPosition>(REL::RelocationID(31373, 32160).address() + REL::Relocate(0x1AD, 0x1CA));
 
 		logger::info("Hooking weather extensions");
+		stl::detour_thunk<WeatherExtensions::Precipitation_Restore>(REL::RelocationID(25640, 26181));
 		stl::detour_thunk<WeatherExtensions::Sky_UpdateColors>(REL::RelocationID(25686, 26233));
+		stl::detour_thunk<WeatherExtensions::Sky_UpdateWeather>(REL::RelocationID(25684, 26231));
 		stl::detour_thunk<WeatherExtensions::Sky_SetDirectionalAmbientColors>(REL::RelocationID(98989, 105643));
 
 		logger::info("Hooking MenuManager::DrawInterfaceStart for menu TAA");
@@ -1078,6 +1657,7 @@ namespace Hooks
 		stl::write_thunk_call<GrassExtensions::BSGrassShaderProperty_ctor>(REL::RelocationID(15214, 15383).address() + Util::VersionedRelocation::Select(0x45B, 0x4F5, 0x4FD));
 		stl::write_vfunc<0x6, GrassExtensions::BSGrassShader_SetupGeometry>(RE::VTABLE_BSGrassShader[0]);
 		stl::write_vfunc<0x6, PostProcessingExtensions::BSParticleShader_SetupGeometry>(RE::VTABLE_BSParticleShader[0]);
+		stl::write_vfunc<0x7, PostProcessingExtensions::BSParticleShader_RestoreGeometry>(RE::VTABLE_BSParticleShader[0]);
 
 		logger::info("Installing post-processing hooks");
 		stl::write_thunk_call<PostProcessingExtensions::Main_HDRTonemapBlendCinematic_Render>(REL::RelocationID(99023, 105674).address() + REL::Relocate(0x1EA, 0x178));
@@ -1107,6 +1687,21 @@ namespace Hooks
 		}
 
 		stl::write_thunk_call<BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights>(REL::RelocationID(100565, 107300).address() + Util::VersionedRelocation::Select(0x523, 0xB0E, 0xB30));
+
+		// Hook engine primary object registration for HIZ Occlusion
+		if (!REL::Module::IsVR()) {
+			const auto registerObjectCall = REL::RelocationID(74809, 76558).address() + REL::Relocate(0x73, 0xD3);
+			if (Util::VersionedRelocation::IsCallTo(registerObjectCall, REL::RelocationID(99923, 106567).address())) {
+				logger::info("Hooking BSAccumProcess::RegisterObject for HiZ Occlusion");
+				stl::write_thunk_call<BSAccumProcess_RegisterObject>(registerObjectCall);
+				globals::features::hiZOcclusion.cullingHookInstalled = true;
+			} else {
+				logger::warn("HiZ Occlusion: unexpected code at BSAccumProcess::RegisterObject call site, early culling disabled");
+			}
+			SunCascades::Install(globals::features::hiZOcclusion.cullingHookInstalled);
+		} else {
+			logger::info("HiZ Occlusion: culling is not supported on Skyrim VR, skipping it");
+		}
 	}
 
 	void InstallEarlyHooks()

@@ -41,24 +41,56 @@ namespace WaterEffects
 		return mipLevel;
 	}
 
-	float GetHeight(PS_INPUT input, float2 currentOffset, float3 normalScalesRcp, float3 mipLevels)
+	static const uint MaxParallaxSteps = 64;
+
+	float GetParallaxAmount(float currBound, float currHeight, float prevHeight, float stepSize)
+	{
+		float prevBound = currBound - stepSize;
+		float delta2 = prevBound - prevHeight;
+		float delta1 = currBound - currHeight;
+		float intersection = (currBound * delta2 - prevBound * delta1) / (delta2 - delta1);
+		return currHeight > currBound ? currBound : intersection;
+	}
+
+	float GetHeight(PS_INPUT input, float2 currentOffset, float3 normalsAmplitude, float3 normalScalesRcp, float3 mipLevels)
 	{
 		float3 heights;
 		heights.x = Normals01Tex.SampleLevel(Normals01Sampler, input.TexCoord1.xy + currentOffset * normalScalesRcp.x, mipLevels.x).w;
 		heights.y = Normals02Tex.SampleLevel(Normals02Sampler, input.TexCoord1.zw + currentOffset * normalScalesRcp.y, mipLevels.y).w;
 		heights.z = Normals03Tex.SampleLevel(Normals03Sampler, input.TexCoord2.xy + currentOffset * normalScalesRcp.z, mipLevels.z).w;
 		heights = 1.0 - heights;
-		heights *= NormalsAmplitude.xyz;
+		heights *= normalsAmplitude;
 		return heights.x + heights.y + heights.z;
 	}
 
-	float2 GetParallaxOffset(PS_INPUT input, float3 normalScalesRcp)
+	float GetMeanAlpha(Texture2D<float4> tex, SamplerState samp)
+	{
+		uint width, height, levels;
+		tex.GetDimensions(0, width, height, levels);
+		return tex.SampleLevel(samp, 0.0.xx, levels - 1).w;
+	}
+
+	float GetMeanHeight(float3 normalsAmplitude)
+	{
+		float3 heights;
+		heights.x = GetMeanAlpha(Normals01Tex, Normals01Sampler);
+		heights.y = GetMeanAlpha(Normals02Tex, Normals02Sampler);
+		heights.z = GetMeanAlpha(Normals03Tex, Normals03Sampler);
+		heights = 1.0 - heights;
+		heights *= normalsAmplitude;
+		return heights.x + heights.y + heights.z;
+	}
+
+	float2 GetParallaxOffset(PS_INPUT input, float3 normalsAmplitude, float3 normalScalesRcp)
 	{
 		float3 viewDirection = normalize(input.WPosition.xyz);
 		float2 parallaxOffsetTS = viewDirection.xy / -viewDirection.z;
 
+		if (SharedData::waterCustomizationSettings.ParallaxStrength == 0.0 || !any(normalsAmplitude))
+			return 0.0;
+
 		// Parallax scale is also multiplied by normalScalesRcp
-		parallaxOffsetTS *= 20.0;
+		parallaxOffsetTS *= 20.0 * SharedData::waterCustomizationSettings.ParallaxStrength;
 
 		float screenNoise = Random::InterleavedGradientNoise(input.HPosition.xy, SharedData::FrameCount);
 
@@ -67,26 +99,22 @@ namespace WaterEffects
 		mipLevels.y = GetMipLevel(input.TexCoord1.zw, Normals02Tex, screenNoise);
 		mipLevels.z = GetMipLevel(input.TexCoord2.xy, Normals03Tex, screenNoise);
 
-		float stepSize = rcp(16.0);
-		float currBound = 0.0;
-		float currHeight = 1.0;
-		float prevHeight = 1.0;
+		// The water plane is the mean surface, so march relative to the mean height
+		float meanHeight = GetMeanHeight(normalsAmplitude);
 
-		[loop] while (currHeight > currBound)
+		float stepSize = rcp((float)SharedData::waterCustomizationSettings.ParallaxQuality);
+		float currBound = 0.0;
+		float currHeight = GetHeight(input, -meanHeight * parallaxOffsetTS.xy, normalsAmplitude, normalScalesRcp, mipLevels);
+		float prevHeight = currHeight;
+
+		[loop] for (uint i = 0; i < MaxParallaxSteps && currHeight > currBound; i++)
 		{
 			prevHeight = currHeight;
 			currBound += stepSize;
-			currHeight = GetHeight(input, currBound * parallaxOffsetTS.xy, normalScalesRcp, mipLevels);
+			currHeight = GetHeight(input, (currBound - meanHeight) * parallaxOffsetTS.xy, normalsAmplitude, normalScalesRcp, mipLevels);
 		}
 
-		float prevBound = currBound - stepSize;
-
-		float delta2 = prevBound - prevHeight;
-		float delta1 = currBound - currHeight;
-		float denominator = delta2 - delta1;
-		float parallaxAmount = (currBound * delta2 - prevBound * delta1) / denominator;
-
-		return parallaxOffsetTS.xy * parallaxAmount;
+		return any(normalsAmplitude) ? parallaxOffsetTS.xy * (GetParallaxAmount(currBound, currHeight, prevHeight, stepSize) - meanHeight) : 0.0;
 	}
 
 #if defined(FLOWMAP)
@@ -94,7 +122,8 @@ namespace WaterEffects
 	{
 		FlowmapData flowData = GetFlowmapDataUV(input, uvShift);
 		float2 baseUV = offset + (flowData.flowVector - float2(multiplier * ((0.001 * ReflectionColor.w) * flowData.color.w), 0));
-		return FlowMapNormalsTex.SampleLevel(FlowMapNormalsSampler, baseUV, mipLevel).w;
+		// Flow strength shrinks the UV footprint, as in GetFlowmapNormal
+		return FlowMapNormalsTex.SampleLevel(FlowMapNormalsSampler, baseUV, mipLevel + log2(GetFlowStrength(flowData.color))).w;
 	}
 
 	float GetFlowmapBlendedHeight(PS_INPUT input, float2 normalMul, float2 uvShift, float mipLevel)
@@ -113,25 +142,34 @@ namespace WaterEffects
 
 	float GetFlowmapParallaxAmount(PS_INPUT input, float2 flowmapDims, float3 viewDirection)
 	{
+		// Taken before the early return, since it needs derivatives
+		float mipLevel = GetFlowmapMipLevel(64 * input.TexCoord3.xy) + SharedData::MipBias;
+
 		float viewDotUp = -viewDirection.z;
 
-		if (viewDotUp < 0.05)
+		if (viewDotUp < 0.05 || SharedData::waterCustomizationSettings.ParallaxStrength == 0.0)
 			return 0.0;
 
 		float2 parallaxDir = viewDirection.xy / -viewDirection.z;
 		parallaxDir.y = -parallaxDir.y;
 
-		float parallaxScale = 0.008 * saturate(viewDotUp * 2.0);
+		float parallaxScale = 0.008 * saturate(viewDotUp * 2.0) * SharedData::waterCustomizationSettings.ParallaxStrength;
 		parallaxDir *= parallaxScale;
 
 		float2 uvShiftPx = 1 / (128 * flowmapDims);
 
-		int numSteps = (int)lerp(32.0, 8.0, viewDotUp);
+		const float quality = (float)SharedData::waterCustomizationSettings.ParallaxQuality;
+		int numSteps = (int)lerp(quality * 2.0, quality * 0.5, viewDotUp);
 		float stepSize = rcp((float)numSteps);
 
+		float meanHeight = 1.0 - GetMeanAlpha(FlowMapNormalsTex, FlowMapNormalsSampler);
+
 		float currBound = 0.0;
-		float currHeight = 1.0;
-		float prevHeight = 1.0;
+		PS_INPUT startInput = input;
+		startInput.TexCoord3.xy = input.TexCoord3.xy - meanHeight * parallaxDir;
+		float2 cellBlend0 = 0.5 + -(-0.5 + abs(frac(input.TexCoord2.zw * (64 * flowmapDims)) * 2 - 1));
+		float currHeight = 1.0 - GetFlowmapBlendedHeight(startInput, cellBlend0, uvShiftPx, mipLevel);
+		float prevHeight = currHeight;
 
 		[loop] for (int i = 0; i < numSteps && currHeight > currBound; i++)
 		{
@@ -139,10 +177,10 @@ namespace WaterEffects
 			currBound += stepSize;
 
 			PS_INPUT offsetInput = input;
-			offsetInput.TexCoord3.xy = input.TexCoord3.xy + currBound * parallaxDir;
+			offsetInput.TexCoord3.xy = input.TexCoord3.xy + (currBound - meanHeight) * parallaxDir;
 
 			float2 cellBlend = 0.5 + -(-0.5 + abs(frac(offsetInput.TexCoord2.zw * (64 * flowmapDims)) * 2 - 1));
-			currHeight = 1.0 - GetFlowmapBlendedHeight(offsetInput, cellBlend, uvShiftPx, 0);
+			currHeight = 1.0 - GetFlowmapBlendedHeight(offsetInput, cellBlend, uvShiftPx, mipLevel);
 		}
 
 		float prevBound = currBound - stepSize;
@@ -150,49 +188,48 @@ namespace WaterEffects
 		float delta1 = currBound - currHeight;
 		float denominator = delta2 - delta1;
 
-		return denominator != 0.0 ? (currBound * delta2 - prevBound * delta1) / denominator : currBound;
+		return (denominator != 0.0 ? (currBound * delta2 - prevBound * delta1) / denominator : currBound) - meanHeight;
 	}
 
-	float GetFlowmapParallaxHeight(PS_INPUT input, float2 currentOffset, float3 normalScalesRcp, float mipLevel)
+	float GetFlowmapParallaxHeight(PS_INPUT input, float2 currentOffset, float normalsAmplitude, float3 normalScalesRcp, float mipLevel)
 	{
 		float height = Normals01Tex.SampleLevel(Normals01Sampler, input.TexCoord1.xy + currentOffset * normalScalesRcp.x, mipLevel).w;
 		height = 1.0 - height;
-		height *= NormalsAmplitude.x;
+		height *= normalsAmplitude;
 		return height;
 	}
 
-	float2 GetFlowmapParallaxUVOffset(PS_INPUT input, float3 viewDirection, float3 normalScalesRcp)
+	float2 GetFlowmapParallaxUVOffset(PS_INPUT input, float3 viewDirection, float normalsAmplitude, float3 normalScalesRcp)
 	{
+		if (SharedData::waterCustomizationSettings.ParallaxStrength == 0.0 || normalsAmplitude == 0.0)
+			return 0.0;
+
 		float2 parallaxOffsetTS = viewDirection.xy / -viewDirection.z;
-		parallaxOffsetTS *= 80.0;
+		parallaxOffsetTS *= 80.0 * SharedData::waterCustomizationSettings.ParallaxStrength;
 
 		float screenNoise = Random::InterleavedGradientNoise(input.HPosition.xy, SharedData::FrameCount);
 		float mipLevel = GetMipLevel(input.TexCoord1.xy, Normals01Tex, screenNoise);
 
-		float stepSize = rcp(16.0);
-		float currBound = 0.0;
-		float currHeight = 1.0;
-		float prevHeight = 1.0;
+		float meanHeight = (1.0 - GetMeanAlpha(Normals01Tex, Normals01Sampler)) * normalsAmplitude;
 
-		[loop] while (currHeight > currBound)
+		float stepSize = rcp((float)SharedData::waterCustomizationSettings.ParallaxQuality);
+		float currBound = 0.0;
+		float currHeight = GetFlowmapParallaxHeight(input, -meanHeight * parallaxOffsetTS.xy, normalsAmplitude, normalScalesRcp, mipLevel);
+		float prevHeight = currHeight;
+
+		[loop] for (uint i = 0; i < MaxParallaxSteps && currHeight > currBound; i++)
 		{
 			prevHeight = currHeight;
 			currBound += stepSize;
-			currHeight = GetFlowmapParallaxHeight(input, currBound * parallaxOffsetTS.xy, normalScalesRcp, mipLevel);
+			currHeight = GetFlowmapParallaxHeight(input, (currBound - meanHeight) * parallaxOffsetTS.xy, normalsAmplitude, normalScalesRcp, mipLevel);
 		}
 
-		float prevBound = currBound - stepSize;
-		float delta2 = prevBound - prevHeight;
-		float delta1 = currBound - currHeight;
-		float denominator = delta2 - delta1;
-		float parallaxAmount = (currBound * delta2 - prevBound * delta1) / denominator;
-
-		return parallaxOffsetTS.xy * parallaxAmount;
+		return normalsAmplitude != 0.0 ? parallaxOffsetTS.xy * (GetParallaxAmount(currBound, currHeight, prevHeight, stepSize) - meanHeight) : 0.0;
 	}
 
-	float2 GetFlowmapParallaxOffset(PS_INPUT input, float2 flowmapDimensions, float3 viewDirection, float3 normalScalesRcp)
+	float2 GetFlowmapParallaxOffset(PS_INPUT input, float2 flowmapDimensions, float3 viewDirection, float normalsAmplitude, float3 normalScalesRcp)
 	{
-		return GetFlowmapParallaxUVOffset(input, viewDirection, normalScalesRcp);
+		return GetFlowmapParallaxUVOffset(input, viewDirection, normalsAmplitude, normalScalesRcp);
 	}
 #endif
 }

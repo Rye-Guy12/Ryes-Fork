@@ -1,7 +1,6 @@
 #include "I18n.h"
 
 #include <Windows.h>
-#include <fstream>
 #include <regex>
 
 #include "Utils/FileSystem.h"
@@ -16,13 +15,149 @@ namespace
 		static const std::regex pattern(R"(^[a-zA-Z]{2,3}(_[a-zA-Z]{2,4})?$)");
 		return std::regex_match(locale, pattern);
 	}
+
+	/**
+	 * The arguments a printf-style string reads, in order, one token per argument: the length modifier that
+	 * changes what is read, then i (integer), f (floating point), s (narrow string), p (pointer) or n.
+	 * Conversions that read the same argument share a token: d/i/o/u/x/X/c all read an int, h and hh read an
+	 * int-promoted value, and %f equals %lf. Anything else stays distinct, so %ls, %hs, %lld or %I64d never
+	 * match %s or %d. MSVC's %S and %C read wide characters and map to the l forms.
+	 * With @p spaceFlag, a space after % is a flag as printf reads it ("% d" reads an int). It is off for text
+	 * that is not a printf format, where "100% de" is prose.
+	 */
+	std::vector<std::string> PrintfArguments(std::string_view text, bool spaceFlag)
+	{
+		const std::string_view flags = spaceFlag ? "-+#0 " : "-+#0";
+		constexpr std::string_view lengths = "hljztLIw";
+		constexpr std::string_view digits = "0123456789";
+		std::vector<std::string> arguments;
+		for (size_t i = 0; i + 1 < text.size(); ++i) {
+			if (text[i] != '%')
+				continue;
+			size_t j = i + 1;
+			if (text[j] == '%') {
+				i = j;
+				continue;
+			}
+			std::vector<std::string> pending;
+			while (j < text.size() && flags.find(text[j]) != std::string_view::npos)
+				++j;
+			if (j < text.size() && text[j] == '*') {
+				pending.emplace_back("i");
+				++j;
+			}
+			while (j < text.size() && digits.find(text[j]) != std::string_view::npos)
+				++j;
+			if (j < text.size() && text[j] == '.') {
+				++j;
+				if (j < text.size() && text[j] == '*') {
+					pending.emplace_back("i");
+					++j;
+				}
+				while (j < text.size() && digits.find(text[j]) != std::string_view::npos)
+					++j;
+			}
+			const size_t lengthStart = j;
+			while (j < text.size() && lengths.find(text[j]) != std::string_view::npos) {
+				const bool sized = text[j] == 'I';
+				++j;
+				while (sized && j < text.size() && digits.find(text[j]) != std::string_view::npos)
+					++j;
+			}
+			if (j >= text.size())
+				break;
+			std::string length(text.substr(lengthStart, j - lengthStart));
+			std::string token;
+			switch (text[j]) {
+			case 'd':
+			case 'i':
+			case 'o':
+			case 'u':
+			case 'x':
+			case 'X':
+			case 'c':
+				if (length == "h" || length == "hh")
+					length.clear();
+				token = length + 'i';
+				break;
+			case 'C':
+				token = "li";
+				break;
+			case 'e':
+			case 'E':
+			case 'f':
+			case 'F':
+			case 'g':
+			case 'G':
+			case 'a':
+			case 'A':
+				if (length == "l")
+					length.clear();
+				token = length + 'f';
+				break;
+			case 's':
+				token = length + 's';
+				break;
+			case 'S':
+				token = "ls";
+				break;
+			case 'p':
+				token = "p";
+				break;
+			case 'n':
+				token = "n";
+				break;
+			default:
+				break;
+			}
+			if (!token.empty()) {
+				arguments.insert(arguments.end(), pending.begin(), pending.end());
+				arguments.push_back(std::move(token));
+				i = j;
+			}
+		}
+		return arguments;
+	}
+
+	/** Whether a translation reads only arguments the English text passes, in the same order and types. */
+	bool ReadsSubsetOf(const std::vector<std::string>& translation, const std::vector<std::string>& english)
+	{
+		return translation.size() <= english.size() && std::equal(translation.begin(), translation.end(), english.begin());
+	}
+
+	/**
+	 * Whether a translation reads only printf arguments its English source passes. English that reads
+	 * arguments is a printf format, so its translation is parsed with the space flag as printf would;
+	 * otherwise "% d" in a translation is treated as prose, as it is in most text with a percent sign.
+	 */
+	bool IsSafeTranslation(std::string_view translation, std::string_view english)
+	{
+		const bool isFormat = !PrintfArguments(english, false).empty();
+		return ReadsSubsetOf(PrintfArguments(translation, isFormat), PrintfArguments(english, isFormat));
+	}
+
+	/** Drops translations that would read printf arguments the English text does not pass, so they fall back to English. */
+	void DropUnsafeFormats(std::unordered_map<std::string, std::string>& strings, const std::unordered_map<std::string, std::string>& english, const std::string& locale)
+	{
+		size_t dropped = 0;
+		for (auto it = strings.begin(); it != strings.end();) {
+			const auto source = english.find(it->first);
+			if (source != english.end() && !IsSafeTranslation(it->second, source->second)) {
+				if (dropped++ < 8)
+					logger::warn("[I18n] '{}' in locale '{}' has format specifiers that differ from English, using English", it->first, locale);
+				it = strings.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (dropped)
+			logger::warn("[I18n] Locale '{}': {} translation(s) replaced by English for unsafe format specifiers", locale, dropped);
+	}
 }
 
 void I18n::Init()
 {
 	std::unique_lock lock(mutex_);
-
-	DiscoverLocales();
 
 	// Always load English as the fallback
 	if (!LoadLocaleInto("en", fallback_)) {
@@ -31,6 +166,8 @@ void I18n::Init()
 			"Inline defaults from T(key, default) will be used.");
 	}
 
+	DiscoverLocales();
+
 	// Determine which locale to use.
 	// The saved locale preference is read from SettingsUser.json by State::Load()
 	// and forwarded here via SetLocale() before or after Init().
@@ -38,10 +175,12 @@ void I18n::Init()
 	if (currentLocale_ != "en") {
 		std::unordered_map<std::string, std::string> loaded;
 		if (LoadLocaleInto(currentLocale_, loaded)) {
+			DropUnsafeFormats(loaded, fallback_, currentLocale_);
 			strings_ = std::move(loaded);
 		} else {
 			logger::warn("[I18n] Could not load locale '{}', falling back to English.",
 				currentLocale_);
+			strings_.clear();
 			currentLocale_ = "en";
 		}
 	}
@@ -58,11 +197,15 @@ const char* I18n::Get(std::string_view key, const char* defaultText) const
 	{
 		std::shared_lock lock(mutex_);
 
-		// 1. Try current locale
+		// 1. Try current locale -- an empty value means untranslated (Weblate stores it
+		// this way rather than omitting the key), so fall through to English instead.
 		if (!strings_.empty()) {
 			auto it = strings_.find(keyStr);
-			if (it != strings_.end()) {
-				return it->second.c_str();
+			if (it != strings_.end() && !it->second.empty()) {
+				// A missing English key skips the format check at load time.
+				if (!defaultText || it->second.find('%') == std::string::npos ||
+					fallback_.contains(keyStr) || IsSafeTranslation(it->second, defaultText))
+					return it->second.c_str();
 			}
 		}
 
@@ -74,31 +217,14 @@ const char* I18n::Get(std::string_view key, const char* defaultText) const
 			}
 		}
 
-		// 3. Check if already cached
-		{
-			auto it = defaultCache_.find(keyStr);
-			if (it != defaultCache_.end()) {
-				return it->second;
-			}
-		}
+		if (defaultText)
+			keyStr = defaultText;
+		if (auto it = defaultCache_.find(keyStr); it != defaultCache_.end())
+			return it->c_str();
 	}
 
-	// Slow path: need to insert into defaultCache_ — acquire exclusive lock
-	{
-		std::unique_lock lock(mutex_);
-
-		// Double-check after acquiring exclusive lock (another thread may have inserted)
-		auto it = defaultCache_.find(keyStr);
-		if (it != defaultCache_.end()) {
-			return it->second;
-		}
-
-		// Store string in deque (pointer-stable: deque never invalidates on push_back)
-		defaultStorage_.emplace_back(defaultText ? std::string(defaultText) : keyStr);
-		const char* ptr = defaultStorage_.back().c_str();
-		defaultCache_.emplace(keyStr, ptr);
-		return ptr;
-	}
+	std::unique_lock lock(mutex_);
+	return defaultCache_.insert(std::move(keyStr)).first->c_str();
 }
 
 std::string I18n::Format(std::string_view key,
@@ -113,6 +239,19 @@ std::string I18n::GetCurrentLocale() const
 {
 	std::shared_lock lock(mutex_);
 	return currentLocale_;
+}
+
+std::vector<std::pair<std::string, std::string>> I18n::CollectStrings(std::string_view keyPrefix) const
+{
+	std::shared_lock lock(mutex_);
+	std::vector<std::pair<std::string, std::string>> result;
+	for (const auto& [key, english] : fallback_) {
+		if (!key.starts_with(keyPrefix))
+			continue;
+		auto it = strings_.find(key);
+		result.emplace_back(key, it != strings_.end() && !it->second.empty() ? it->second : english);
+	}
+	return result;
 }
 
 void I18n::SetLocale(const std::string& locale)
@@ -131,23 +270,37 @@ void I18n::SetLocale(const std::string& locale)
 		// English uses fallback_ directly; no need for strings_
 		strings_.clear();
 		defaultCache_.clear();
-		defaultStorage_.clear();
 		currentLocale_ = "en";
+		generation_.fetch_add(1, std::memory_order_relaxed);
 		logger::info("[I18n] Switched to English (en).");
 		return;
 	}
 
 	std::unordered_map<std::string, std::string> loaded;
 	if (LoadLocaleInto(locale, loaded)) {
+		DropUnsafeFormats(loaded, fallback_, locale);
 		strings_ = std::move(loaded);
 		defaultCache_.clear();
-		defaultStorage_.clear();
 		currentLocale_ = locale;
+		generation_.fetch_add(1, std::memory_order_relaxed);
 		logger::info("[I18n] Switched to locale '{}'.", locale);
 	} else {
 		logger::warn("[I18n] Failed to load locale '{}'. Staying on '{}'.",
 			locale, currentLocale_);
 	}
+}
+
+int I18n::GetCoveragePercent() const
+{
+	std::shared_lock lock(mutex_);
+	if (currentLocale_ == "en" || fallback_.empty())
+		return 100;
+	size_t translated = 0;
+	for (const auto& [key, value] : strings_) {
+		if (!value.empty() && fallback_.contains(key))
+			++translated;
+	}
+	return static_cast<int>(translated * 100 / fallback_.size());
 }
 
 std::vector<std::pair<std::string, std::string>> I18n::GetAvailableLocales() const
@@ -163,15 +316,15 @@ void I18n::Reload()
 	fallback_.clear();
 	strings_.clear();
 	defaultCache_.clear();
-	defaultStorage_.clear();
 	availableLocales_.clear();
 
-	DiscoverLocales();
 	LoadLocaleInto("en", fallback_);
+	DiscoverLocales();
 
 	if (currentLocale_ != "en") {
 		std::unordered_map<std::string, std::string> loaded;
 		if (LoadLocaleInto(currentLocale_, loaded)) {
+			DropUnsafeFormats(loaded, fallback_, currentLocale_);
 			strings_ = std::move(loaded);
 		} else {
 			logger::warn(
@@ -182,6 +335,7 @@ void I18n::Reload()
 		}
 	}
 
+	generation_.fetch_add(1, std::memory_order_relaxed);
 	logger::info("[I18n] Reloaded. Locale: {}  |  {} fallback keys",
 		currentLocale_, fallback_.size());
 }
@@ -194,7 +348,7 @@ void I18n::DiscoverLocales()
 
 	if (!std::filesystem::exists(translationsPath)) {
 		logger::info("[I18n] Translations directory not found: {}",
-			translationsPath.string());
+			Util::PathHelpers::ToUtf8(translationsPath));
 		// At minimum, register English as available
 		availableLocales_.emplace_back("en", "English");
 		return;
@@ -203,28 +357,34 @@ void I18n::DiscoverLocales()
 	for (const auto& entry : std::filesystem::directory_iterator(translationsPath)) {
 		if (!entry.is_regular_file())
 			continue;
-		auto ext = entry.path().extension().string();
+		auto ext = Util::PathHelpers::ToUtf8(entry.path().extension());
 		// Case-insensitive extension check
 		std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 		if (ext != ".json")
 			continue;
 
-		auto locale = entry.path().stem().string();
+		auto locale = Util::PathHelpers::ToUtf8(entry.path().stem());
+		if (!IsValidLocaleCode(locale))
+			continue;
 		std::string displayName = locale;  // default to code
 
 		// Try to read _meta.language for a friendly display name
-		try {
-			std::ifstream f(entry.path());
-			if (f.is_open()) {
-				nlohmann::json j;
-				f >> j;
-				if (j.contains("_meta") && j["_meta"].contains("language")) {
-					displayName = j["_meta"]["language"].get<std::string>();
-				}
+		if (const auto document = Util::FileHelpers::ReadJsonObject(entry.path(), "locale file")) {
+			if (locale != "en" && std::ranges::none_of(document->items(), [this](const auto& item) {
+					const auto& value = item.value();
+					if (item.key() == "_meta" || !value.is_string())
+						return false;
+					const auto& text = value.template get_ref<const std::string&>();
+					const auto source = fallback_.find(item.key());
+					return !text.empty() && (source == fallback_.end() || IsSafeTranslation(text, source->second));
+				}))
+				continue;
+			if (const auto meta = document->find("_meta"); meta != document->end() && meta->is_object()) {
+				if (const auto language = meta->find("language"); language != meta->end() && language->is_string())
+					displayName = language->get<std::string>();
 			}
-		} catch (const std::exception& e) {
-			logger::warn("[I18n] Error reading metadata from {}: {}",
-				entry.path().string(), e.what());
+		} else if (locale != "en") {
+			continue;
 		}
 
 		availableLocales_.emplace_back(locale, displayName);
@@ -244,9 +404,8 @@ void I18n::DiscoverLocales()
 			return a.first < b.first;
 		});
 
-	if (availableLocales_.empty()) {
-		availableLocales_.emplace_back("en", "English");
-	}
+	if (availableLocales_.empty() || availableLocales_.front().first != "en")
+		availableLocales_.insert(availableLocales_.begin(), { "en", "English" });
 }
 
 bool I18n::LoadLocaleInto(const std::string& locale,
@@ -254,42 +413,27 @@ bool I18n::LoadLocaleInto(const std::string& locale,
 {
 	auto filePath = GetLocaleFilePath(locale);
 
-	std::ifstream f(filePath);
-	if (!f.is_open()) {
-		logger::info("[I18n] Locale file not found: {}", filePath.string());
+	std::string error;
+	const auto document = Util::FileHelpers::ReadJsonObject(filePath, "locale file", 0, &error);
+	if (!document) {
+		if (error.empty())
+			logger::info("[I18n] Locale file not found: {}", Util::PathHelpers::ToUtf8(filePath));
 		return false;
 	}
 
-	try {
-		nlohmann::json j;
-		f >> j;
+	for (const auto& [key, value] : document->items()) {
+		if (key == "_meta")
+			continue;
 
-		if (!j.is_object()) {
-			logger::warn("[I18n] Locale file is not a JSON object: {}", filePath.string());
-			return false;
+		if (value.is_string() && (locale == "en" || !value.get_ref<const std::string&>().empty())) {
+			target[key] = value.get<std::string>();
 		}
-
-		size_t count = 0;
-		for (auto& [key, value] : j.items()) {
-			// Skip the metadata block
-			if (key == "_meta")
-				continue;
-
-			if (value.is_string()) {
-				target[key] = value.get<std::string>();
-				++count;
-			}
-		}
-
-		logger::info("[I18n] Loaded {} keys from '{}'", count, filePath.string());
-		return true;
-	} catch (const nlohmann::json::parse_error& e) {
-		logger::error("[I18n] JSON parse error in {}: {}", filePath.string(), e.what());
-		return false;
-	} catch (const std::exception& e) {
-		logger::error("[I18n] Error loading {}: {}", filePath.string(), e.what());
-		return false;
 	}
+
+	if (locale != "en")
+		DropUnsafeFormats(target, fallback_, locale);
+	logger::info("[I18n] Loaded {} keys from '{}'", target.size(), Util::PathHelpers::ToUtf8(filePath));
+	return !target.empty();
 }
 
 std::filesystem::path I18n::GetLocaleFilePath(const std::string& locale) const
@@ -351,6 +495,12 @@ std::string I18n::DetectSystemLocale() const
 	case LANG_KOREAN:
 		detected = "ko";
 		break;
+	case LANG_DUTCH:
+		detected = "nl";
+		break;
+	case LANG_SWEDISH:
+		detected = "sv";
+		break;
 	case LANG_GERMAN:
 		detected = "de";
 		break;
@@ -404,7 +554,7 @@ std::string I18n::DetectSystemLocale() const
 	// Try matching just the primary language prefix (e.g. "zh" matches "zh_CN")
 	std::string prefix = detected.substr(0, 2);
 	for (const auto& [code, name] : availableLocales_) {
-		if (code.starts_with(prefix)) {
+		if (code == prefix || code.starts_with(prefix + "_")) {
 			return code;
 		}
 	}

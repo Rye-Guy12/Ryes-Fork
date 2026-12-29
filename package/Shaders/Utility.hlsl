@@ -1,33 +1,44 @@
+#include "Common/Color.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/LodLandscape.hlsli"
 #include "Common/Math.hlsli"
+#include "Common/Permutation.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
 #include "Common/Skinned.hlsli"
+
+#if defined(TREE_INSTANCING) && defined(VSHADER)
+#	include "TreeInstancing/TreeInstancing.hlsli"
+#endif
 #if defined(RENDER_SHADOWMASK) || defined(RENDER_SHADOWMASKSPOT) || defined(RENDER_SHADOWMASKPB) || defined(RENDER_SHADOWMASKDPB)
 #	define RENDER_SHADOWMASK_ANY
 #endif
+#if defined(PSHADER) && (defined(INTERIOR_WINDOW_PANE) || defined(INTERIOR_WINDOW_CASTER) || defined(RENDER_SHADOWMASK))
+#	include "Common/WindowShadow.hlsli"
+#endif
 
+#if defined(VSHADER)
 struct VS_INPUT
 {
 	float4 PositionMS: POSITION0;
 
-#if defined(TEXTURE)
+#	if defined(TEXTURE)
 	float2 TexCoord: TEXCOORD0;
-#endif
+#	endif
 
-#if defined(NORMALS)
+#	if defined(NORMALS)
 	float4 Normal: NORMAL0;
 	float4 Bitangent: BINORMAL0;
-#endif
-#if defined(VC)
+#	endif
+#	if defined(VC)
 	float4 Color: COLOR0;
-#endif
-#if defined(SKINNED)
+#	endif
+#	if defined(SKINNED)
 	float4 BoneWeights: BLENDWEIGHT0;
 	float4 BoneIndices: BLENDINDICES0;
-#endif
+#	endif
 };
+#endif
 
 struct VS_OUTPUT
 {
@@ -68,13 +79,21 @@ struct VS_OUTPUT
 	float Depth: TEXCOORD2;
 #	endif
 #endif
+#if defined(INTERIOR_WINDOW_PANE)
+	float ClipDistance: SV_ClipDistance0;
+#endif
+#if (defined(RENDER_SHADOWMAP) || defined(INTERIOR_WINDOW_CASTER)) && !defined(RENDER_SHADOWMAP_PB) && !defined(INTERIOR_WINDOW_PANE)
+	float2 CasterClipZW: TEXCOORD7;
+#elif defined(INTERIOR_WINDOW_PANE)
+	nointerpolation uint TransmitOnly: TEXCOORD7;
+#endif
 };
 
 #ifdef VSHADER
 cbuffer PerTechnique : register(b0)
 {
 	float4 HighDetailRange : packoffset(c0);  // loaded cells center in xy, size in zw
-	float2 ParabolaParam : packoffset(c1);       // inverse radius in x, y is 1 for forward hemisphere or -1 for backward hemisphere
+	float2 ParabolaParam : packoffset(c1);    // inverse radius in x, y is 1 for forward hemisphere or -1 for backward hemisphere
 };
 
 cbuffer PerMaterial : register(b1)
@@ -96,16 +115,49 @@ float2 SmoothSaturate(float2 value)
 	return value * value * (3 - 2 * value);
 }
 
+// Tree Instancing never batches the LOD draws Tree Wind sways, and its batch constants share b3 with the wind buffer
+#	if defined(TREE_WIND) && defined(VC) && !defined(TREE_ANIM) && !defined(LOD_LANDSCAPE) && !defined(SKINNED) && !defined(TREE_INSTANCING)
+#		define TREE_WIND_VS
+#		include "TreeWind/TreeWind.hlsli"
+#	endif
+
+#	if defined(EM_TERRAIN_VT) && defined(LOD_LANDSCAPE) && !defined(RENDER_SHADOWMAP)
+#		define EM_LOD_TERRAIN_VS
+#		include "ExtendedMaterials/ExtendedMaterialsLodTerrain.hlsli"
+#	endif
+
+#	if defined(SKINNED)
+#		include "Common/SoftBody.hlsli"
+#	endif
+
+#	if defined(SKINNED) || defined(TREE_WIND_VS)
+VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
+#	elif defined(TREE_INSTANCING)
+VS_OUTPUT main(VS_INPUT input, uint instanceID : SV_InstanceID)
+#	else
 VS_OUTPUT main(VS_INPUT input)
+#	endif
 {
 	VS_OUTPUT vsout;
+#	if defined(TREE_INSTANCING)
+	// One draw covers a batch of trees: each reads the constants the engine wrote for it
+	const TreeInstancing::UtilityInstance treeInstance = TreeInstancing::LoadUtility(instanceID);
+	const float4x4 world = treeInstance.World;
+	const float4 treeParams = treeInstance.TreeParams;
+#	else
+	const float4x4 world = World;
+	const float4 treeParams = TreeParams;
+#	endif
+#	if defined(RENDER_SHADOWMAP) && !defined(RENDER_SHADOWMAP_PB)
+	vsout.CasterClipZW = float2(0, 1);
+#	endif
 
 #	if (defined(RENDER_DEPTH) && defined(RENDER_SHADOWMASK_ANY)) || SHADOWFILTER == 2
 	vsout.PositionCS.xy = input.PositionMS.xy;
 #		if defined(RENDER_SHADOWMASKDPB) || defined(RENDER_SHADOWMASKSPOT) || defined(RENDER_SHADOWMASKPB)
-	vsout.PositionCS.z = ShadowFadeParam.z;
+	vsout.PositionCS.z = FrameBuffer::ToNativeDepth(ShadowFadeParam.z);
 #		else
-	vsout.PositionCS.z = HighDetailRange.x;
+	vsout.PositionCS.z = FrameBuffer::ToNativeDepth(HighDetailRange.x);
 #		endif
 	vsout.PositionCS.w = 1;
 #	elif defined(STENCIL_ABOVE_WATER)
@@ -122,13 +174,26 @@ VS_OUTPUT main(VS_INPUT input)
 #		endif
 
 #		if defined(VC) && defined(NORMALS) && defined(TREE_ANIM)
-	float2 treeTmp1 = SmoothSaturate(abs(2 * frac(float2(0.1, 0.25) * (TreeParams.w * TreeParams.y * TreeParams.x) + dot(input.PositionMS.xyz, 1.0.xxx) + 0.5) - 1));
-	float normalMult = (treeTmp1.x + 0.1 * treeTmp1.y) * (input.Color.w * TreeParams.z);
+	float2 treeTmp1 = SmoothSaturate(abs(2 * frac(float2(0.1, 0.25) * (treeParams.w * treeParams.y * treeParams.x) + dot(input.PositionMS.xyz, 1.0.xxx) + 0.5) - 1));
+	float normalMult = (treeTmp1.x + 0.1 * treeTmp1.y) * (input.Color.w * treeParams.z);
 	positionMS.xyz += normalMS.xyz * normalMult;
 #		endif
 
+#		if defined(TREE_WIND_VS)
+	// Same offset as Lighting.hlsl, so depth and shadow passes match the swaying trees
+	if (TreeWind::IsEnabled()) {
+		float nearScale = TreeWind::GetNearScale(float3x4(World[0], World[1], World[2]), input.PositionMS.xyz);
+		positionMS.xy += TreeWind::GetOffset(input.PositionMS.xyz, TreeWind::Wind.x, vertexID, nearScale);
+	}
+#		endif
+
+#		if defined(EM_LOD_TERRAIN_VS)
+	// Mirrors Lighting.hlsl's LOD land snap, so the depth prepass matches the colour pass: a colour pass below the
+	// prepass depth fails its depth test and leaves holes.
+	positionMS.z += LodTerrainSnap(mul(World, positionMS).xyz) * rcp(World[2][2]);
+#		endif
 #		if defined(LOD_LANDSCAPE)
-	positionMS = LodLandscape::AdjustLodLandscapeVertexPositionMS(positionMS, World, HighDetailRange);
+	positionMS = LodLandscape::AdjustLodLandscapeVertexPositionMS(positionMS, world, HighDetailRange);
 #		endif
 
 #		if defined(SKINNED)
@@ -137,12 +202,24 @@ VS_OUTPUT main(VS_INPUT input)
 	float3x4 worldMatrix = Skinned::GetBoneTransformMatrix(Bones, boneIndices, FrameBuffer::CameraPosAdjust.xyz, input.BoneWeights);
 	precise float4 positionWS = float4(mul(positionMS, transpose(worldMatrix)), 1);
 
+	// Same deformation as Lighting.hlsl, so depth and shadow passes match the lit shape
+	const SoftBody::Deformation softBody = SoftBody::Load(vertexID);
+	positionWS.xyz += softBody.Offset;
+
 	positionCS = mul(FrameBuffer::CameraViewProj, positionWS);
 #		else
-	precise float4x4 modelViewProj = mul(FrameBuffer::CameraViewProj, World);
+#			if defined(TREE_INSTANCING)
+	// Same arithmetic as the mul below compiles to, so the depth matches the main pass bit for bit
+	precise float4x4 modelViewProj = TreeInstancing::MulRows(FrameBuffer::CameraViewProj, world);
+#			else
+	precise float4x4 modelViewProj = mul(FrameBuffer::CameraViewProj, world);
+#			endif
 	positionCS = mul(modelViewProj, positionMS);
 #		endif
 
+#		if defined(RENDER_SHADOWMAP) && !defined(RENDER_SHADOWMAP_PB)
+	vsout.CasterClipZW = positionCS.zw;
+#		endif
 #		if defined(RENDER_SHADOWMAP) && defined(RENDER_SHADOWMAP_CLAMPED)
 	positionCS.z = max(0, positionCS.z);
 #		endif
@@ -157,16 +234,20 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.PositionCS.w = positionCS.w;
 #		else
 	vsout.PositionCS = positionCS;
+#			if defined(REVERSE_Z) && defined(RENDER_SHADOWMASK_ANY) && !defined(RENDER_DEPTH)
+	vsout.PositionCS = Permutation::OffsetDecalDepth(vsout.PositionCS);
+#			endif
 #		endif
 
 #		if defined(RENDER_NORMAL)
 	float3 normalVS = float3(1, 1, 1);
 #			if defined(SKINNED)
 	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, boneIndices, input.BoneWeights);
+	boneRSMatrix = mul(softBody.Rotation, boneRSMatrix);
 	normalMS = normalize(mul(normalMS, transpose(boneRSMatrix)));
 	normalVS = mul(FrameBuffer::CameraView, float4(normalMS, 0)).xyz;
 #			else
-	normalVS = mul(mul(FrameBuffer::CameraView, World), float4(normalMS, 0)).xyz;
+	normalVS = mul(mul(FrameBuffer::CameraView, world), float4(normalMS, 0)).xyz;
 #			endif
 #			if defined(RENDER_NORMAL_CLAMP)
 	normalVS = max(min(normalVS, 0.1), -0.1);
@@ -186,7 +267,7 @@ VS_OUTPUT main(VS_INPUT input)
 	texCoord.xy = input.TexCoord * TexcoordOffset.zw + TexcoordOffset.xy;
 
 #			if defined(RENDER_NORMAL)
-	texCoord.z = max(1, 0.0013333333 * positionCS.z + 0.8);
+	texCoord.z = max(1, 0.0013333333 * FrameBuffer::ToStandardClipZ(positionCS) + 0.8);
 
 	float falloff = 1;
 #				if defined(RENDER_NORMAL_FALLOFF)
@@ -220,14 +301,15 @@ VS_OUTPUT main(VS_INPUT input)
 #		endif
 
 #		if defined(RENDER_SHADOWMASK_ANY)
-	vsout.Alpha.x = 1 - pow(saturate(dot(positionCS.xyz, positionCS.xyz) / ShadowFadeParam.x), 8);
+	float3 fadePositionCS = FrameBuffer::ToStandardClip(positionCS);
+	vsout.Alpha.x = 1 - pow(saturate(dot(fadePositionCS, fadePositionCS) / ShadowFadeParam.x), 8);
 
 #			if defined(SKINNED)
 	vsout.PositionMS.xyz = positionWS.xyz;
 #			else
 	vsout.PositionMS.xyz = positionMS.xyz;
 #			endif
-	vsout.PositionMS.w = positionCS.z;
+	vsout.PositionMS.w = FrameBuffer::ToStandardClipZ(positionCS);
 #		endif
 
 #		if (defined(ALPHA_TEST) && defined(VC)) || defined(LOCALMAP_FOGOFWAR)
@@ -241,13 +323,15 @@ VS_OUTPUT main(VS_INPUT input)
 #	endif
 
 #	if defined(OFFSET_DEPTH)
-	vsout.PositionCS.z += 10.0;
+	vsout.PositionCS = FrameBuffer::OffsetClipDepth(vsout.PositionCS, FrameBuffer::IsReverseProjection() ? vsout.PositionCS.z * (2.0 / 3.0) : 10.0);
 #	endif
 
 	return vsout;
 }
 #endif
 
+// The depth pass and the flat-projection shadow map passes are drawn curved; the Soft Body feature binds
+// these stages for nothing else
 typedef VS_OUTPUT PS_INPUT;
 
 struct PS_OUTPUT
@@ -309,15 +393,30 @@ cbuffer AlphaTestRefCB : register(b11)
 	float AlphaTestRefRS : packoffset(c0);
 }
 
+#	if SHADOWFILTER == 8
+static const uint ShadowPCFSampleCount = 16;
+#	else
+static const uint ShadowPCFSampleCount = 8;
+#	endif
+
+float2 GetShadowPCFOffset(uint index)
+{
+#	if SHADOWFILTER == 8
+	return Random::PoissonSampleOffsets16[index];
+#	else
+	return Random::SpiralSampleOffsets8[index];
+#	endif
+}
+
 float SampleShadowPCF(Texture2DArray<float4> tex, SamplerComparisonState samp, float2 baseUV, float layerIndex, float compareValue, float2x2 rotationMatrix, float radius)
 {
 	float visibility = 0.0;
-	[unroll] for (int i = 0; i < 8; i++)
+	[unroll] for (uint i = 0; i < ShadowPCFSampleCount; i++)
 	{
-		float2 offset = mul(Random::SpiralSampleOffsets8[i], rotationMatrix) * radius;
+		float2 offset = mul(GetShadowPCFOffset(i), rotationMatrix) * radius;
 		visibility += tex.SampleCmpLevelZero(samp, float3(baseUV + offset, layerIndex), compareValue).x;
 	}
-	return visibility / 8.0;
+	return visibility / ShadowPCFSampleCount;
 }
 
 float SampleShadow3x3(Texture2DArray<float4> tex, SamplerComparisonState samp, float2 baseUV, float layerIndex, float compareValue, float2 texelSize)
@@ -334,22 +433,94 @@ float SampleShadow3x3(Texture2DArray<float4> tex, SamplerComparisonState samp, f
 	return visibility / 9.0;
 }
 
+float GetSunTanAngularRadius()
+{
+	// Utility is compiled without the general feature defines, so this cannot sit behind PHYSICAL_SKY.
+	// The feature buffer always carries physSkyData; it is zeroed while Physical Sky is not loaded.
+	if (SharedData::physSkyData.enabled && SharedData::physSkyData.diskAngularRadius.w > 0.0)
+		return tan(SharedData::physSkyData.diskAngularRadius.w);
+	return 0.00465;
+}
+
+float2 GetShadowProjectionScale(float4x3 projection)
+{
+	return float2(length(float3(projection[0].x, projection[1].x, projection[2].x)),
+		length(float3(projection[0].z, projection[1].z, projection[2].z)));
+}
+
+#	if defined(RENDER_SHADOWMASK)
+float GetCascadeCompareOffset(float4x3 projection, float engineOffset)
+{
+	float cascade0DepthScale = GetShadowProjectionScale(ShadowMapProj[0]).y;
+	float cascadeDepthScale = GetShadowProjectionScale(projection).y;
+	return min(engineOffset, AlphaTestRef.y * cascadeDepthScale / max(cascade0DepthScale, 1e-12));
+}
+#	endif
+
+float SampleShadowPCSS(Texture2DArray<float4> tex, SamplerComparisonState samp, float2 baseUV, float layerIndex, float compareValue, float2x2 rotationMatrix, float2 projectionScale, float maxOccluderDistance)
+{
+	uint width, height, elements;
+	tex.GetDimensions(width, height, elements);
+	const float2 texSize = float2(width, height);
+	const float minRadius = 1.5 / texSize.x;
+	const float sunTan = GetSunTanAngularRadius();
+	const float searchRadius = max(maxOccluderDistance * sunTan * projectionScale.x, minRadius);
+
+	float blockerDepth = 0.0;
+	float blockerCount = 0.0;
+	[unroll] for (uint i = 0; i < 16; i++)
+	{
+		const float2 uv = baseUV + mul(Random::PoissonSampleOffsets16[i], rotationMatrix) * searchRadius;
+		const int2 texel = clamp(int2(uv * texSize), 0, int2(texSize) - 1);
+		const float depth = tex.Load(int4(texel, (int)layerIndex, 0)).x;
+		if (depth < compareValue) {
+			blockerDepth += depth;
+			blockerCount += 1.0;
+		}
+	}
+
+	if (blockerCount == 0.0)
+		return 1.0;
+
+	const float occluderDistance = (compareValue - blockerDepth / blockerCount) / max(projectionScale.y, 1e-8);
+	const float radius = clamp(occluderDistance * sunTan * projectionScale.x, minRadius, searchRadius);
+
+	float visibility = 0.0;
+	[unroll] for (uint j = 0; j < 16; j++)
+	{
+		const float2 uv = baseUV + mul(Random::PoissonSampleOffsets16[j], rotationMatrix) * radius;
+		visibility += tex.SampleCmpLevelZero(samp, float3(uv, layerIndex), compareValue).x;
+	}
+	return visibility / 16.0;
+}
+
 float SampleDualParaboloidShadowPCF(Texture2DArray<float4> tex, SamplerComparisonState samp, float2 baseUV, float layerIndex, float compareValue, float2x2 rotationMatrix, float radius, bool lowerHalf)
 {
 	float visibility = 0.0;
-	[unroll] for (int i = 0; i < 8; i++)
+	[unroll] for (uint i = 0; i < ShadowPCFSampleCount; i++)
 	{
-		float2 offset = mul(Random::SpiralSampleOffsets8[i], rotationMatrix) * radius;
+		float2 offset = mul(GetShadowPCFOffset(i), rotationMatrix) * radius;
 		float2 uv = baseUV + offset;
 		uv.y = lowerHalf ? max(uv.y, 0.5) : min(uv.y, 0.5);
 		visibility += tex.SampleCmpLevelZero(samp, float3(uv, layerIndex), compareValue).x;
 	}
-	return visibility / 8.0;
+	return visibility / ShadowPCFSampleCount;
 }
+
+#	if defined(INTERIOR_WINDOW_CASTER) && !defined(RENDER_SHADOWMAP_PB)
+void ClipWindowCaster(PS_INPUT input)
+{
+	// Clamping and raster bias flatten sunward meshes onto the cascade's near plane.
+	WindowShadow::ClipSunwardCaster(input.PositionCS.xy, input.CasterClipZW.x / input.CasterClipZW.y);
+}
+#	endif
 
 PS_OUTPUT main(PS_INPUT input)
 {
 	PS_OUTPUT psout;
+#	if defined(INTERIOR_WINDOW_CASTER) && !defined(RENDER_SHADOWMAP_PB)
+	ClipWindowCaster(input);
+#	endif
 
 #	if defined(ADDITIONAL_ALPHA_MASK)
 	uint2 alphaMask = input.PositionCS.xy;
@@ -387,7 +558,11 @@ PS_OUTPUT main(PS_INPUT input)
 	baseTexCoord = input.TexCoord0.xy;
 #		endif
 #	endif
+#	if defined(RENDER_SHADOWMAP) && defined(ALPHA_TEST)
+	float4 baseColor = TexBaseSampler.Sample(SampBaseSampler, baseTexCoord);
+#	else
 	float4 baseColor = TexBaseSampler.SampleBias(SampBaseSampler, baseTexCoord, SharedData::MipBias);
+#	endif
 
 #	if defined(RENDER_SHADOWMAP_PB)
 	if (input.TexCoord1.z < 0) {
@@ -435,7 +610,7 @@ PS_OUTPUT main(PS_INPUT input)
 	float2 depthUv = input.PositionCS.xy * VPOSOffset.xy + VPOSOffset.zw;
 	float depth = TexDepthUtilitySampler.Sample(SampDepthSampler, depthUv).x;
 
-	shadowMapDepth = depth;
+	shadowMapDepth = FrameBuffer::ToStandardDepth(depth);
 
 #			if defined(FOCUS_SHADOW)
 	uint3 stencilDimensions;
@@ -469,21 +644,24 @@ PS_OUTPUT main(PS_INPUT input)
 	if (EndSplitDistances.z >= shadowMapDepth) {
 		float4x3 lightProjectionMatrix = ShadowMapProj[0];
 		float shadowMapThreshold = AlphaTestRef.y;
+		float cascadeCompareOffset = AlphaTestRef.y;
 		float cascadeIndex = 0;
 		if (2.5 < EndSplitDistances.w && EndSplitDistances.y < shadowMapDepth) {
 			lightProjectionMatrix = ShadowMapProj[2];
 			shadowMapThreshold = AlphaTestRef.z;
+			cascadeCompareOffset = GetCascadeCompareOffset(ShadowMapProj[2], AlphaTestRef.z);
 			cascadeIndex = 2;
 		} else if (EndSplitDistances.x < shadowMapDepth) {
 			lightProjectionMatrix = ShadowMapProj[1];
 			shadowMapThreshold = AlphaTestRef.z;
+			cascadeCompareOffset = GetCascadeCompareOffset(ShadowMapProj[1], AlphaTestRef.z);
 			cascadeIndex = 1;
 		}
 
 		float shadowVisibility = 0;
 
 		float3 positionLS = mul(transpose(lightProjectionMatrix), float4(positionMS.xyz, 1)).xyz;
-		float shadowMapCompareValue = positionLS.z - shadowMapThreshold;
+		float shadowMapCompareValue = positionLS.z - cascadeCompareOffset;
 
 #			if SHADOWFILTER == 0
 		float shadowMapValue = TexShadowMapSampler.Sample(SampShadowMapSampler, float3(positionLS.xy, cascadeIndex)).x;
@@ -495,14 +673,19 @@ PS_OUTPUT main(PS_INPUT input)
 #			elif SHADOWFILTER == 2
 		shadowVisibility = SampleShadow3x3(TexShadowMapSamplerComp, SampShadowMapSamplerComp, positionLS.xy, cascadeIndex, shadowMapCompareValue, ShadowSampleParam.zw);
 #			elif SHADOWFILTER == 4 || SHADOWFILTER == 8
-		shadowVisibility = SampleShadowPCF(TexShadowMapSamplerComp, SampShadowMapSamplerComp, positionLS.xy, cascadeIndex, shadowMapCompareValue, rotationMatrix, ShadowSampleParam.z);
+		if (stencilValue != 0)
+			shadowVisibility = SampleShadowPCSS(TexShadowMapSamplerComp, SampShadowMapSamplerComp, positionLS.xy, cascadeIndex, shadowMapCompareValue, rotationMatrix, GetShadowProjectionScale(lightProjectionMatrix), 1024.0);
+		else
+			shadowVisibility = SampleShadowPCF(TexShadowMapSamplerComp, SampShadowMapSamplerComp, positionLS.xy, cascadeIndex, shadowMapCompareValue, rotationMatrix, ShadowSampleParam.z);
 #			endif
 
+		if (SharedData::InInterior)
+			shadowVisibility *= WindowShadow::Visibility(uint(cascadeIndex), positionLS);
 		if (cascadeIndex < 1 && StartSplitDistances.y < shadowMapDepth) {
 			float cascade1ShadowVisibility = 0;
 
 			float3 cascade1PositionLS = mul(transpose(ShadowMapProj[1]), float4(positionMS.xyz, 1)).xyz;
-			float cascade1ShadowMapCompareValue = cascade1PositionLS.z - AlphaTestRef.z;
+			float cascade1ShadowMapCompareValue = cascade1PositionLS.z - GetCascadeCompareOffset(ShadowMapProj[1], AlphaTestRef.z);
 
 #			if SHADOWFILTER == 0
 			float cascade1ShadowMapValue = TexShadowMapSampler.Sample(SampShadowMapSampler, float3(cascade1PositionLS.xy, 1)).x;
@@ -514,9 +697,14 @@ PS_OUTPUT main(PS_INPUT input)
 #			elif SHADOWFILTER == 2
 			cascade1ShadowVisibility = SampleShadow3x3(TexShadowMapSamplerComp, SampShadowMapSamplerComp, cascade1PositionLS.xy, 1, cascade1ShadowMapCompareValue, ShadowSampleParam.zw);
 #			elif SHADOWFILTER == 4 || SHADOWFILTER == 8
-			cascade1ShadowVisibility = SampleShadowPCF(TexShadowMapSamplerComp, SampShadowMapSamplerComp, cascade1PositionLS.xy, 1, cascade1ShadowMapCompareValue, rotationMatrix, ShadowSampleParam.z);
+			if (stencilValue != 0)
+				cascade1ShadowVisibility = SampleShadowPCSS(TexShadowMapSamplerComp, SampShadowMapSamplerComp, cascade1PositionLS.xy, 1, cascade1ShadowMapCompareValue, rotationMatrix, GetShadowProjectionScale(ShadowMapProj[1]), 1024.0);
+			else
+				cascade1ShadowVisibility = SampleShadowPCF(TexShadowMapSamplerComp, SampShadowMapSamplerComp, cascade1PositionLS.xy, 1, cascade1ShadowMapCompareValue, rotationMatrix, ShadowSampleParam.z);
 #			endif
 
+			if (SharedData::InInterior)
+				cascade1ShadowVisibility *= WindowShadow::Visibility(1, cascade1PositionLS);
 			float cascade1BlendFactor = smoothstep(0, 1, (shadowMapDepth - StartSplitDistances.y) / (EndSplitDistances.x - StartSplitDistances.y));
 			shadowVisibility = lerp(shadowVisibility, cascade1ShadowVisibility, cascade1BlendFactor);
 
@@ -529,7 +717,9 @@ PS_OUTPUT main(PS_INPUT input)
 			float3 focusShadowMapUv = float3(focusShadowMapPosition.xy, StartSplitDistances.w + focusShadowIndex);
 			float focusShadowMapCompareValue = focusShadowMapPosition.z - 3 * shadowMapThreshold;
 #			if SHADOWFILTER == 4 || SHADOWFILTER == 8
-			float focusShadowVisibility = SampleShadowPCF(TexFocusShadowMapSamplerComp, SampFocusShadowMapSamplerComp, focusShadowMapUv.xy, focusShadowMapUv.z, focusShadowMapCompareValue, rotationMatrix, ShadowSampleParam.z);
+			float focusShadowVisibility = SampleShadowPCSS(TexFocusShadowMapSamplerComp, SampFocusShadowMapSamplerComp, focusShadowMapUv.xy, focusShadowMapUv.z, focusShadowMapCompareValue, rotationMatrix, GetShadowProjectionScale(FocusShadowMapProj[focusShadowIndex]), 256.0);
+#			elif SHADOWFILTER == 2
+			float focusShadowVisibility = SampleShadow3x3(TexFocusShadowMapSamplerComp, SampFocusShadowMapSamplerComp, focusShadowMapUv.xy, focusShadowMapUv.z, focusShadowMapCompareValue, ShadowSampleParam.zw);
 #			else
 			float focusShadowVisibility = TexFocusShadowMapSamplerComp.SampleCmpLevelZero(SampFocusShadowMapSamplerComp, focusShadowMapUv, focusShadowMapCompareValue).x;
 #			endif
@@ -654,12 +844,16 @@ PS_OUTPUT main(PS_INPUT input)
 #		elif defined(RENDER_NORMAL_CLEAR) && !defined(DEBUG_COLOR)
 	testAlpha = 0;
 #		endif
+#		if !defined(INTERIOR_WINDOW_PANE)
 	if (-AlphaTestRefRS + testAlpha < 0) {
 		discard;
 	}
+#		endif
 #	endif
 
-#	if defined(RENDER_SHADOWMASK_ANY)
+#	if defined(INTERIOR_WINDOW_PANE)
+	psout.Color = WindowShadow::EncodePane(input.TexCoord1.x / input.TexCoord1.y, testAlpha, AlphaTestRefRS, input.TransmitOnly != 0).xxxx;
+#	elif defined(RENDER_SHADOWMASK_ANY)
 	psout.Color.xyzw = shadowColor;
 #	elif defined(DEBUG_SHADOWSPLIT)
 
@@ -691,6 +885,9 @@ PS_OUTPUT main(PS_INPUT input)
 	psout.Color = float4(DebugColor.xyz, 1);
 #	elif defined(RENDER_BASE_TEXTURE)
 	psout.Color.xyzw = baseColor;
+#		if defined(TRUE_PBR)
+	psout.Color.xyz = TransferFunctions::LinearToGamma22(baseColor.xyz);
+#		endif
 #	elif defined(LOCALMAP_FOGOFWAR)
 	psout.Color = float4(0, 0, 0, input.Alpha);
 #	elif defined(GRAYSCALE_MASK)

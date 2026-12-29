@@ -2,6 +2,8 @@
 
 #include "../I18n/I18n.h"
 #include "Utils/D3D.h"
+#include "Utils/MathUtils.h"
+#include "Utils/Serialize.h"
 #include <DirectXTex.h>
 
 #define I18N_KEY_PREFIX "feature.hair_specular."
@@ -72,13 +74,18 @@ void HairSpecular::DrawSettings()
 							  "Marschner hair model might have overly bright transmission without self-shadowing.\n"));
 	}
 	ImGui::SliderFloat(T(TKEY("self_shadow_strength"), "Self Shadow Strength"), &settings.SelfShadowStrength, 0.0f, 1.0f, "%.2f");
-	ImGui::SliderFloat(T(TKEY("self_shadow_exponent"), "Self Shadow Exponent"), &settings.SelfShadowExponent, 0.0f, 10.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("self_shadow_exponent"), "Self Shadow Exponent"), &settings.SelfShadowExponent, 0.01f, 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 	ImGui::SliderFloat(T(TKEY("self_shadow_scale"), "Self Shadow Scale"), &settings.SelfShadowScale, 0.0f, 10.0f, "%.2f");
 }
 
 void HairSpecular::LoadSettings(json& o_json)
 {
 	settings = o_json;
+	const Settings defaults{};
+	settings.HairMode = std::min(settings.HairMode, 1u);
+	settings.HairGlossiness = Util::ClampFinite(settings.HairGlossiness, defaults.HairGlossiness, 0.0f, 256.0f);
+	settings.SelfShadowExponent = Util::ClampFinite(settings.SelfShadowExponent, defaults.SelfShadowExponent, 0.01f, 10.0f);
+	settings.SelfShadowScale = Util::ClampFinite(settings.SelfShadowScale, defaults.SelfShadowScale, 0.0f, 10.0f);
 }
 
 void HairSpecular::SaveSettings(json& o_json)
@@ -124,7 +131,7 @@ void HairSpecular::SetupResources()
 			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
 			.Texture2D = {
 				.MostDetailedMip = 0,
-				.MipLevels = 10 }
+				.MipLevels = texTangentShift->desc.MipLevels }
 		};
 		texTangentShift->CreateSRV(srvDesc);
 	}
@@ -138,6 +145,31 @@ void HairSpecular::Prepass()
 		ID3D11ShaderResourceView* srv = texTangentShift->srv.get();
 		context->PSSetShaderResources(73, 1, &srv);
 	}
+}
+
+void HairSpecular::PostPostLoad()
+{
+	Hooks::Install();
+}
+
+void HairSpecular::Hooks::BSLightingShaderProperty_PostLinkObject::thunk(RE::BSLightingShaderProperty* a_property, RE::NiStream& a_stream)
+{
+	func(a_property, a_stream);
+	// Extra data is linked by now; the shader property's own flags pick the hair technique.
+	if (!a_property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kHairTint))
+		return;
+
+	const auto* extra = a_property->GetExtraData(NormalFlowMarker);
+	if (!extra)
+		return;
+
+	const auto* marker = netimmerse_cast<const RE::NiIntegerExtraData*>(extra);
+	if (!marker) {
+		logger::warn("[HairSpecular] {} has {} extra data that is not an NiIntegerExtraData", a_stream.inputFilePath, NormalFlowMarker);
+		return;
+	}
+	if (marker->value != 0)
+		a_property->flags.set(NormalFlowFlag);
 }
 
 #undef I18N_KEY_PREFIX

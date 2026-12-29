@@ -1,17 +1,21 @@
+#include "CSEditor/EditorWindow.h"
 #include "Deferred.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
 #include "Globals.h"
 #include "Hooks.h"
 #include "I18n/I18n.h"
+#include "Integrity.h"
 #include "Menu.h"
+#include "Menu/AdvancedSettingsRenderer.h"
 #include "Menu/ThemeManager.h"
-#include "SceneSettingsManager.h"
+#include "NativeMenu/NativeMenu.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "Utils/EditorIDCache.h"
 
-
-#define DLLEXPORT __declspec(dllexport)
+#include <fstream>
+#include <spdlog/sinks/ostream_sink.h>
 
 std::list<std::string> errors;
 
@@ -27,8 +31,10 @@ void InitializeLog([[maybe_unused]] spdlog::level::level_enum a_level = spdlog::
 		util::report_and_fail("Failed to find standard logging directory"sv);
 	}
 
-	*path /= std::format("{}.log"sv, Plugin::NAME);
-	auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
+	*path /= "BottledShaders.log"sv;
+	Util::FileHelpers::EnsureDirectoryExists(path->parent_path());
+	auto file = std::make_shared<std::ofstream>(*path, std::ios::binary | std::ios::trunc);
+	spdlog::sink_ptr sink(new spdlog::sinks::ostream_sink_mt(*file), [file](auto* a_sink) { delete a_sink; });
 #endif
 
 #ifndef NDEBUG
@@ -45,19 +51,26 @@ void InitializeLog([[maybe_unused]] spdlog::level::level_enum a_level = spdlog::
 	spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [%t] [%s:%#] %v");
 }
 
-extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
+SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 {
 #ifndef NDEBUG
 	while (!REX::W32::IsDebuggerPresent()) {};
 #endif
 	InitializeLog();
 	logger::info("Loaded {} {}", Plugin::NAME, Plugin::VERSION.string());
-	SKSE::Init(a_skse);
-	SKSE::AllocTrampoline(1 << 10);
+	SKSE::Init(a_skse, false);
+	logger::info("{} {} | branch: {} | describe: {} | hash: {}{}",
+		Plugin::DISPLAY_NAME,
+		Util::GetFormattedVersion(Plugin::VERSION),
+		Plugin::BUILD_BRANCH.empty() ? "(detached)" : Plugin::BUILD_BRANCH,
+		Plugin::BUILD_DESCRIBE,
+		Plugin::BUILD_HASH.empty() ? "unknown" : Plugin::BUILD_HASH,
+		Plugin::BUILD_DIRTY ? " (dirty)" : "");
+	SKSE::AllocTrampoline(1 << 11);
 	return Load();
 }
 
-extern "C" DLLEXPORT constinit auto SKSEPlugin_Version = []() noexcept {
+SKSE_PLUGIN_VERSION = []() noexcept {
 	SKSE::PluginVersionData v;
 	v.PluginName(Plugin::NAME.data());
 	v.PluginVersion(Plugin::VERSION);
@@ -66,7 +79,7 @@ extern "C" DLLEXPORT constinit auto SKSEPlugin_Version = []() noexcept {
 	return v;
 }();
 
-extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Query(const SKSE::QueryInterface*, SKSE::PluginInfo* pluginInfo)
+SKSE_PLUGIN_QUERY(const SKSE::QueryInterface*, SKSE::PluginInfo* pluginInfo)
 {
 	pluginInfo->name = SKSEPlugin_Version.pluginName;
 	pluginInfo->infoVersion = SKSE::PluginInfo::kVersion;
@@ -77,24 +90,33 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Query(const SKSE::QueryInterface*, 
 void MessageHandler(SKSE::MessagingInterface::Message* message)
 {
 	switch (message->type) {
+	case SKSE::MessagingInterface::kPreLoadGame:
+	case SKSE::MessagingInterface::kNewGame:
+		{
+			AdvancedSettingsRenderer::ResetDevelopmentConditionsState();
+			if (errors.empty())
+				Feature::ForEachLoadedFeature("GameReset", [](Feature* feature) { feature->GameReset(); });
+			break;
+		}
 	case SKSE::MessagingInterface::kPostPostLoad:
 		{
 			if (errors.empty()) {
 				Deferred::Hooks::Install();
 				Hooks::Install();
+				Util::EditorIDCache::Install();
 				EngineFix::InstallOnPostPostLoadFixes();
 				FrameAnnotations::OnPostPostLoad();
+
+				globals::state->flatWorldMapLoaded = GetModuleHandleW(L"FlatMapMarkersSSE.dll") != nullptr;
+				if (globals::state->flatWorldMapLoaded)
+					logger::info("FlatMapMarkersSSE detected, world map effects are disabled while the paper map is open");
 
 				auto shaderCache = globals::shaderCache;
 
 				// Run feature PostPostLoad() first so features can disable themselves if needed
 				Feature::ForEachLoadedFeature("PostPostLoad", [](Feature* feature) { feature->PostPostLoad(); });
 
-				// Register scene settings event handler (Interior Only transitions)
-				SceneSettingsManager::MenuOpenCloseEventHandler::Register();
-
-				// Now validate disk cache after features have had a chance to modify their state
-				shaderCache->ValidateDiskCache();
+				shaderCache->RemoveLegacyDiskCache();
 
 				if (shaderCache->UseFileWatcher())
 					shaderCache->StartFileWatcher();
@@ -106,11 +128,12 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 		{
 			for (auto it = errors.begin(); it != errors.end(); ++it) {
 				auto& errorMessage = *it;
-				RE::DebugMessageBox(std::format("Community Shaders\n{}, will disable all hooks and features", errorMessage).c_str());
+				RE::DebugMessageBox(std::format("{}\n{}, will disable all hooks and features", Plugin::DISPLAY_NAME, errorMessage).c_str());
 			}
 
 			if (errors.empty()) {
 				globals::OnDataLoaded();
+				State::RegisterSceneTransitions();
 				EngineFix::InstallOnDataLoadedFixes();
 				FrameAnnotations::OnDataLoaded();
 
@@ -121,22 +144,31 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 					std::this_thread::sleep_for(100ms);
 				}
 
+				// The boot compile pass is over.
+				shaderCache->SetBackgroundCompilation(true);
+
 				if (globals::game::quitGame) {
 					logger::info("Game was closed, skipping feature DataLoaded methods");
 					break;
 				}
 
 				if (shaderCache->IsDiskCache()) {
-					shaderCache->WriteDiskCacheInfo();
+					shaderCache->TrimDiskCache();
 				}
 
 				Feature::ForEachLoadedFeature("DataLoaded", [](Feature* feature) { feature->DataLoaded(); });
+
+				NativeMenu::Register();
 			}
 
 			break;
 		}
+	case SKSE::MessagingInterface::kSaveGame:
+		EditorWindow::GetSingleton()->ReleaseTimeForSave();
+		break;
 	case SKSE::MessagingInterface::kPostLoadGame:
 		{
+			AdvancedSettingsRenderer::ResetDevelopmentConditionsState();
 			if (errors.empty())
 				Feature::ForEachLoadedFeature("GameLoaded", [](Feature* feature) { feature->GameLoaded(); });
 			break;
@@ -163,7 +195,8 @@ bool Load()
 	I18n::GetSingleton()->Init();
 
 	state->Load();
-	state->LoadTheme();  // Load theme settings from SettingsTheme.json
+	state->shaderDebugInfoAtStartup = state->enableShaderDebugInfo;
+	state->LoadTheme();  // Load the active theme preset
 
 	// Initialize theme system - create default themes and discover existing ones
 	globals::menu->CreateDefaultThemes();  // Creates JSON files if they don't exist
@@ -172,6 +205,8 @@ bool Load()
 
 	auto log = spdlog::default_logger();
 	log->set_level(state->GetLogLevel());
+
+	Integrity::Start();
 
 	const std::array incompatibleDLLs = {
 		L"Data/SKSE/Plugins/ShaderTools.dll",
@@ -184,14 +219,43 @@ bool Load()
 		L"Data/SKSE/Plugins/NVIDIA_Reflex.dll",
 		L"Data/SKSE/Plugins/MARA.dll",
 		L"Data/SKSE/Plugins/NativeWaterLightStabilizer.dll",
-	    L"Data/SKSE/Plugins/DynamicWetness.dll"
+		L"Data/SKSE/Plugins/HorizonFix.dll",
+		L"Data/SKSE/Plugins/DynamicWetness.dll",
+		L"Data/SKSE/Plugins/skyrim-runtime-extender/reversed_z.dll",
+		L"Data/SKSE/Plugins/NativeMeshLightFlickerFix.dll",
+		L"Data/SKSE/Plugins/DripSim.dll",
+		L"Data/SKSE/Plugins/DripSimRain.dll"
 	};
 
 	for (const auto dll : incompatibleDLLs) {
-		if (LoadLibrary(dll)) {
+		if (std::filesystem::exists(dll)) {
 			auto errorMessage = std::format("Incompatible DLL {} detected", stl::utf16_to_utf8(dll).value_or("<unicode conversion error>"s));
 			logger::error("{}", errorMessage);
 			errors.push_back(errorMessage);
+		}
+	}
+
+	const auto path = std::filesystem::path("Data/SKSE/Plugins/SexLabUtil.dll");
+
+	DWORD dummy;
+	const auto size = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+
+	if (size) {
+		std::vector<std::byte> data(size);
+
+		if (GetFileVersionInfoW(path.c_str(), 0, size, data.data())) {
+			VS_FIXEDFILEINFO* info = nullptr;
+			UINT infoSize = 0;
+
+			if (VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &infoSize) && info) {
+				const auto major = HIWORD(info->dwFileVersionMS);
+
+				if (major < 2) {
+					auto errorMessage = std::format("Incompatible version of SexLabUtil.dll detected. Use SexLab P+ instead");
+					logger::error("{}", errorMessage);
+					errors.push_back(errorMessage);
+				}
+			}
 		}
 	}
 

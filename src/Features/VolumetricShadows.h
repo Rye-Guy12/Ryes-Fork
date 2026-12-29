@@ -11,7 +11,8 @@ public:
 	/** @brief Returns the short identifier used for file paths and logging. */
 	virtual inline std::string GetShortName() override { return "VolumetricShadows"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "VOLUMETRIC_SHADOWS"; }
-	virtual std::string_view GetCategory() const override { return FeatureCategories::kLighting; }
+	virtual std::string_view GetCategory() const override { return FeatureCategories::kShadows; }
+	virtual bool HasSettings() const override { return false; }
 	virtual bool IsCore() const override { return true; }
 	/** @brief Indicates this feature appears in the settings menu. */
 	virtual bool IsInMenu() const override { return true; }
@@ -59,7 +60,8 @@ public:
 	ID3D11SamplerState* linearSampler = nullptr;
 
 	/** @brief Draws the ImGui settings panel for volumetric shadows. */
-	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
 	/** @brief Creates GPU resources including samplers, compute shaders, and shadow textures. */
 	virtual void SetupResources() override;
 	/** @brief Releases and recompiles all compute shaders. */

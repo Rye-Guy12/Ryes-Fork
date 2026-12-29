@@ -13,6 +13,7 @@ public:
 	virtual inline std::string GetShortName() override { return "TerrainHelper"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "TERRAIN_HELPER"; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kLandscapeAndTextures; }
+	virtual bool HasSettings() const override { return false; }
 
 	/** @brief Returns a description and list of key features for the UI summary. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
@@ -36,6 +37,9 @@ public:
 
 	std::shared_mutex extendedSlotsMutex;
 	std::unordered_map<uint32_t, ExtendedSlots> extendedSlots;
+	std::unordered_map<uint32_t, std::vector<RE::BSGeometry*>> extendedSlotUsers;
+	std::unordered_map<RE::BSGeometry*, uint32_t> extendedSlotGeometries;
+	std::vector<ExtendedSlots> retiredSlots;
 	RE::BGSTextureSet* defaultLandTexture;
 	bool enabled = false;
 
@@ -45,6 +49,7 @@ public:
 	virtual void DataLoaded() override;
 	/** @brief Installs the BSLightingShader material setup hook after plugin load. */
 	virtual void PostPostLoad() override;
+	virtual void Reset() override;
 	virtual std::string GetFeatureModLink() override { return MakeNexusModURL(MOD_ID); }
 
 	/**
@@ -52,6 +57,17 @@ public:
 	 * @param a_context The D3D11 device context to set shader resources on.
 	 */
 	void SetShaderResources(ID3D11DeviceContext* a_context);
+
+	/**
+	 * @brief Returns the Terrain Helper displacement map of landscape layer `layer` (t92 + layer)
+	 * for the current draw.
+	 * @param layer Landscape layer, 0-5.
+	 * @return The SRV, or nullptr when the layer has none.
+	 */
+	ID3D11ShaderResourceView* GetDisplacementSRV(uint32_t layer) const;
+
+	/** @brief The texture set whose slot 3 is the displacement map of a legacy land texture, or nullptr when it has none. */
+	RE::BGSTextureSet* GetDisplacementSet(const RE::TESLandTexture* landTexture) const;
 
 	/**
 	 * @brief Extracts parallax textures from a land object's texture sets and caches them by material hash.

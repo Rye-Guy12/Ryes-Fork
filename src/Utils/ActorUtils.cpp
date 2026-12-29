@@ -86,4 +86,33 @@ namespace Util
 			return true;
 		}
 	}
+
+	RE::BSVisit::BSVisitControl TraverseCollision(RE::NiAVObject* a_root, const std::function<RE::BSVisit::BSVisitControl(RE::bhkNiCollisionObject*)>& a_func)
+	{
+		if (!a_root)
+			return RE::BSVisit::BSVisitControl::kContinue;
+
+		const RE::NiPointer<RE::NiAVObject> keepAlive{ a_root };
+		auto* collision = a_root->collisionObject.get();
+		const auto address = reinterpret_cast<std::uintptr_t>(collision);
+		if (address >= 0x10000 && address < 0x0000800000000000ull && address % alignof(void*) == 0) {
+			if (auto* havok = collision->AsBhkNiCollisionObject(); havok && a_func(havok) == RE::BSVisit::BSVisitControl::kStop)
+				return RE::BSVisit::BSVisitControl::kStop;
+		}
+
+		auto result = RE::BSVisit::BSVisitControl::kContinue;
+		if (auto* node = a_root->AsNode()) {
+			auto& children = node->GetChildren();
+			for (std::uint16_t index = 0; index < children.capacity(); ++index) {
+				// Guards capacity set with no storage; not a substitute for the main-thread contract.
+				if (!children.begin())
+					break;
+				const RE::NiPointer<RE::NiAVObject> child = children[index];
+				result = TraverseCollision(child.get(), a_func);
+				if (result == RE::BSVisit::BSVisitControl::kStop)
+					break;
+			}
+		}
+		return result;
+	}
 }

@@ -2,6 +2,7 @@
 
 #include "Globals.h"
 #include <filesystem>
+#include <functional>
 
 /**
  * Centralized system for tracking and managing feature issues
@@ -55,7 +56,7 @@ namespace FeatureIssues
 		{
 			OBSOLETE,          // Known obsolete feature with replacement info
 			VERSION_MISMATCH,  // Feature exists but version is incompatible
-			OVERRIDE_FAILED,   // Override file failed to load or apply
+			BASELINE_FAILED,   // Baseline preset file failed to load or apply
 			UNKNOWN            // Feature not recognized by this CS version
 		};
 
@@ -66,8 +67,8 @@ namespace FeatureIssues
 		bool IsObsolete() const { return issueType == IssueType::OBSOLETE; }
 		/** @brief Checks if issue type is VERSION_MISMATCH. */
 		bool IsVersionMismatch() const { return issueType == IssueType::VERSION_MISMATCH; }
-		/** @brief Checks if issue type is OVERRIDE_FAILED. */
-		bool IsOverrideFailed() const { return issueType == IssueType::OVERRIDE_FAILED; }
+		/** @brief Checks if issue type is BASELINE_FAILED. */
+		bool IsBaselineFailed() const { return issueType == IssueType::BASELINE_FAILED; }
 		/** @brief Checks if issue type is UNKNOWN. */
 		bool IsUnknown() const { return issueType == IssueType::UNKNOWN; }
 		/** @brief Checks whether a replacement feature is specified. */
@@ -88,11 +89,29 @@ namespace FeatureIssues
 	 */
 	void ClearFeatureIssues();
 
-	/**
-	 * Check if there are any feature issues to display
-	 * @return true if there are any feature issues that need attention
-	 */
-	bool HasFeatureIssues();
+	/** @brief A harmless report about a preset: part of it was skipped, the rest works. */
+	struct PresetNotice
+	{
+		// Built when drawn: notices are reported before the saved language loads.
+		std::function<std::string()> message;  // One-line summary
+		std::function<std::string()> details;  // Tooltip text
+		bool keepOnRefresh = false;            // Not about a preset file, so rediscovery would not report it again
+	};
+
+	/** @brief Adds a preset notice. */
+	void AddPresetNotice(PresetNotice notice);
+
+	/** @brief Removes the notices about preset files, before those files are discovered again. */
+	void ClearPresetFileNotices();
+
+	/** @brief Number of preset notices; these are not part of GetFeatureIssues. */
+	size_t GetPresetNoticeCount();
+
+	/** @brief Removes every notice until it is reported again: by a preset refresh, or next session for keepOnRefresh ones. */
+	void DismissPresetNotices();
+
+	/** @brief Draws the preset notices, one wrapped line each with its details in a tooltip. */
+	void DrawPresetNotices();
 
 	/**
 	 * Check if any obsolete features that modified shader directory are present
@@ -117,6 +136,9 @@ namespace FeatureIssues
 	 */
 	FeatureFileInfo GetFeatureFileInfo(const std::string& featureName);
 
+	/** @brief Local "YYYY-MM-DD HH:MM:SS" form of a file time, or "Unknown" when it cannot be converted. */
+	std::string FormatFileTimestamp(std::filesystem::file_time_type timestamp);
+
 	/**
 	 * Add a feature issue to the tracking system
 	 *
@@ -135,6 +157,9 @@ namespace FeatureIssues
 	 * Draw UI for feature issues (rejected and obsolete features)
 	 */
 	void DrawFeatureIssuesUI();
+
+	/** @brief The cleanup steps the actions card supports, as one tooltip text. */
+	std::string GetCleanupGuide();
 
 	/**
 	 * Delete feature directory and related files safely

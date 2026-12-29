@@ -3,9 +3,13 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 namespace Util
 {
+	/** @brief Forces weather and refreshes its cloud passes and sky model. */
+	void ForceWeather(RE::Sky* a_sky, RE::TESWeather* a_weather, bool a_override);
+
 	/** @brief Pending celestial synchronization requests consumed by the sky update hook. */
 	struct CelestialTransitionRequest
 	{
@@ -45,6 +49,7 @@ namespace Util
 		// Conversion constants
 		constexpr float GAME_UNIT_TO_CM = 1.428f;
 		constexpr float GAME_UNIT_TO_M = GAME_UNIT_TO_CM / 100.0f;
+		constexpr float GAME_UNIT_TO_KM = GAME_UNIT_TO_M / 1000.0f;
 		constexpr float GAME_UNIT_TO_FEET = GAME_UNIT_TO_CM / 30.48f;
 		constexpr float GAME_UNIT_TO_INCHES = GAME_UNIT_TO_CM / 2.54f;
 
@@ -60,6 +65,7 @@ namespace Util
 		// Distance conversions
 		inline float GameUnitsToMeters(float gameUnits) { return gameUnits * GAME_UNIT_TO_M; }
 		inline float GameUnitsToCm(float gameUnits) { return gameUnits * GAME_UNIT_TO_CM; }
+		inline float GameUnitsToKm(float gameUnits) { return gameUnits * GAME_UNIT_TO_KM; }
 		inline float GameUnitsToFeet(float gameUnits) { return gameUnits * GAME_UNIT_TO_FEET; }
 		inline float GameUnitsToInches(float gameUnits) { return gameUnits * GAME_UNIT_TO_INCHES; }
 
@@ -77,8 +83,11 @@ namespace Util
 		{
 			if (!std::isfinite(degrees))
 				return 0.0f;
-			while (degrees < 0.0f) degrees += 360.0f;
-			while (degrees >= 360.0f) degrees -= 360.0f;
+			degrees = std::fmod(degrees, 360.0f);
+			if (degrees < 0.0f)
+				degrees += 360.0f;
+			if (degrees >= 360.0f)
+				degrees -= 360.0f;
 			return degrees;
 		}
 
@@ -86,8 +95,11 @@ namespace Util
 		{
 			if (!std::isfinite(degrees))
 				return 0.0f;
-			while (degrees > 180.0f) degrees -= 360.0f;
-			while (degrees < -180.0f) degrees += 360.0f;
+			degrees = std::fmod(degrees, 360.0f);
+			if (degrees > 180.0f)
+				degrees -= 360.0f;
+			if (degrees < -180.0f)
+				degrees += 360.0f;
 			return degrees;
 		}
 
@@ -116,6 +128,30 @@ namespace Util
 		uint y;
 	};
 	DispatchCount GetScreenDispatchCount(bool a_dynamic = true);
+
+	/** @brief Pixel rectangle with an inclusive minimum and an exclusive maximum. */
+	struct ScreenRect
+	{
+		uint left = 0;
+		uint top = 0;
+		uint right = 0;
+		uint bottom = 0;
+
+		[[nodiscard]] bool Empty() const { return right <= left || bottom <= top; }
+		[[nodiscard]] uint Width() const { return right - left; }
+		[[nodiscard]] uint Height() const { return bottom - top; }
+		/** @brief Grows to also cover a rectangle; empty rectangles are ignored. */
+		void Include(const ScreenRect& a_other);
+	};
+
+	/**
+	 * @brief Projects a world-space box to the pixel rectangle it covers, widened by one pixel.
+	 * @param a_center Box center in world space.
+	 * @param a_halfExtent Box half extents in world space.
+	 * @param a_size Target size in pixels; a fractional size is clamped to its ceiling.
+	 * @return The clamped rectangle, empty when the box is outside the view, or the whole target when it crosses the eye plane.
+	 */
+	ScreenRect ProjectBoxToScreenRect(const float3& a_center, const float3& a_halfExtent, float2 a_size);
 
 	/**
 	 * @brief Checks if dynamic resolution is currently enabled.
@@ -146,6 +182,43 @@ namespace Util
 	};
 
 	/**
+	 * @brief Limits a graph to one sample per frame. Graphs only sample while drawn, so
+	 * after a skipped frame the next samples carry the hidden gap and the open hitch;
+	 * the first kWarmupFrames are dropped so they don't dominate the graph's scale.
+	 */
+	class GraphSampleGate
+	{
+	private:
+		uint32_t lastFrame = UINT32_MAX;
+		uint32_t warmupFrames = 0;
+
+	public:
+		// Covers the open hitch plus the profiler's 3-frame readback latency.
+		static constexpr uint32_t kWarmupFrames = 10;
+
+		/**
+		 * @brief Whether the graph should record a sample this frame.
+		 * @param frame Current frame number.
+		 * @return False for repeat calls within a frame and while warming up after a skipped frame.
+		 */
+		bool ShouldSample(uint32_t frame)
+		{
+			if (frame == lastFrame)
+				return false;
+			if (frame != lastFrame + 1)
+				warmupFrames = kWarmupFrames;
+			lastFrame = frame;
+			if (warmupFrames == 0)
+				return true;
+			warmupFrames--;
+			return false;
+		}
+
+		/** @brief ShouldSample() for the current render frame. */
+		bool ShouldSample();
+	};
+
+	/**
      * @brief Retrieves the seasonal texture swap for a given texture set, if available.
      *
      * This function checks if a given texture set has been swapped by Seasons of Skyrim.
@@ -160,11 +233,47 @@ namespace Util
      */
 	[[nodiscard]] RE::BGSTextureSet* GetSeasonalSwap(RE::BGSTextureSet* textureSet);
 
+	/** @brief Whether Seasons of Skyrim (po3_SeasonsOfSkyrim.dll) is loaded. */
+	[[nodiscard]] inline bool IsSeasonsOfSkyrimLoaded()
+	{
+		static const bool loaded = GetModuleHandle(L"po3_SeasonsOfSkyrim.dll") != nullptr;
+		return loaded;
+	}
+
+	/**
+	 * @brief GetSeasonalSwap for land that may never have loaded. Seasons of Skyrim writes pad12C only when the engine
+	 * sets up a loaded cell's land, so this asks it for the swap in the current season and worldspace instead.
+	 */
+	[[nodiscard]] RE::BGSTextureSet* ResolveSeasonalSwap(RE::BGSTextureSet* textureSet);
+
 	// TESForm formatting helpers
 	std::string FormatTESForm(const RE::TESForm* form);
 	std::string FormatWeather(const RE::TESWeather* weather);
 
 	bool IsInterior();
+
+	/** @brief Sun disc visibility in [0, 1] from its sky shader blend alpha; 0 when the sun is missing or hidden. */
+	float GetSunVisibility(const RE::Sun* a_sun);
+
+	/** @brief Half-angle tangent a sky billboard covers seen from a_viewer, or a_fallback when it has no usable bound. */
+	float GetBillboardHalfTan(const RE::NiAVObject* a_billboard, const RE::NiPoint3& a_viewer, float a_fallback);
+
+	std::string_view GetCurrentWorldspaceEditorID();
+	bool IsObjectLODTree(const char* name, const RE::BSShaderProperty* property);
+	bool IsHarvestableFlora(RE::TESObjectREFR* a_ref);
+	float GetFractionalGameMonth(const RE::Calendar& calendar);
+	float GetPrecipitationIntensity(const RE::TESWeather* weather);
+	bool IsArchitecturalModel(const RE::TESModel* model);
+	bool IsPlacedFireCandidate(RE::TESBoundObject* a_base);
+
+	/**
+	 * @brief Resolves the worldspace supplying LAND data through parent inheritance.
+	 * @return The LAND owner, or nullptr for a null input.
+	 */
+	RE::TESWorldSpace* GetLandDataWorldspace(RE::TESWorldSpace* worldSpace);
+
+	/** @brief Calls `visit` with every cell of the loaded exterior grid and its absolute cell coordinates. */
+	void ForEachGridCell(const std::function<void(RE::TESObjectCELL& cell, int32_t x, int32_t y)>& visit);
 
 	/**
 	 * @brief Converts a 2D world position to cell coordinates.
@@ -184,6 +293,27 @@ namespace Util
 	 */
 	void WorldToCell(const RE::NiPoint3& worldPos, int32_t& x, int32_t& y);
 
+	inline constexpr float ExteriorCellSize = 4096.0f;
+
+	struct ExteriorGrid
+	{
+		int32_t originX;
+		int32_t originY;
+		uint32_t width;
+	};
+
+	[[nodiscard]] std::optional<ExteriorGrid> GetExteriorGrid();
+	[[nodiscard]] const RE::TESObjectLAND* GetLoadedLand(const ExteriorGrid& a_grid, uint32_t x, uint32_t y);
+
+	/**
+	 * @brief Derives inward-facing world-space frustum planes from a camera frustum and transform.
+	 * @param edgePadding World units the four side planes are pushed outward.
+	 */
+	void ComputeFrustumPlanes(RE::NiFrustumPlanes& out, const RE::NiFrustum& viewFrustum, const RE::NiTransform& transform, float edgePadding = 0.0f);
+
+	/** @brief True when a sphere is not fully outside any of the frustum's planes. */
+	[[nodiscard]] bool IsSphereInFrustum(const RE::NiFrustumPlanes& frustum, const RE::NiPoint3& center, float radius);
+
 	/**
 	 * @brief Converts a four-character string to a uint32_t for efficient comparison.
 	 *
@@ -198,4 +328,7 @@ namespace Util
 	{
 		return s[0] | s[1] << 8 | s[2] << 16 | s[3] << 24;
 	}
+
+	/** @brief Writes a transform's rotation and translation into row-major 3x4 form, without its uniform scale. */
+	void StoreTransform3x4NoScale(DirectX::XMFLOAT3X4& Dest, const RE::NiTransform& Source);
 }  // namespace Util

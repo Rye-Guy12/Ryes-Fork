@@ -32,6 +32,11 @@ namespace Effects11Util
 	// only uses VS/PS/CS full-screen passes, so the HS/DS/GS/SO stages are not captured.
 	struct D3D11FullStateBackup
 	{
+		D3D11FullStateBackup() = default;
+		D3D11FullStateBackup(const D3D11FullStateBackup&) = delete;
+		D3D11FullStateBackup& operator=(const D3D11FullStateBackup&) = delete;
+		~D3D11FullStateBackup() { Release(); }
+
 		// Input Assembler
 		ID3D11InputLayout* iaInputLayout = nullptr;
 		D3D11_PRIMITIVE_TOPOLOGY iaTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -113,6 +118,10 @@ namespace Effects11Util
 
 		void Restore(ID3D11DeviceContext* ctx)
 		{
+			// D3D11 drops an SRV if the pass still has the same subresource bound for writing.
+			ctx->OMSetRenderTargets(kMaxRTVs, omRTVs, omDSV);
+			ctx->CSSetUnorderedAccessViews(0, kMaxUAVs, csUAVs, nullptr);
+
 			ctx->IASetInputLayout(iaInputLayout);
 			ctx->IASetPrimitiveTopology(iaTopology);
 			ctx->IASetVertexBuffers(0, kMaxVBs, iaVertexBuffers, iaVBStrides, iaVBOffsets);
@@ -132,7 +141,6 @@ namespace Effects11Util
 			ctx->PSSetShaderResources(0, kMaxSRVs, psSRVs);
 			ctx->PSSetSamplers(0, kMaxSamplers, psSamplers);
 
-			ctx->OMSetRenderTargets(kMaxRTVs, omRTVs, omDSV);
 			ctx->OMSetBlendState(omBlendState, omBlendFactor, omSampleMask);
 			ctx->OMSetDepthStencilState(omDepthStencilState, omStencilRef);
 
@@ -140,7 +148,6 @@ namespace Effects11Util
 			ctx->CSSetConstantBuffers(0, kMaxCBs, csCBs);
 			ctx->CSSetShaderResources(0, kMaxSRVs, csSRVs);
 			ctx->CSSetSamplers(0, kMaxSamplers, csSamplers);
-			ctx->CSSetUnorderedAccessViews(0, kMaxUAVs, csUAVs, nullptr);
 		}
 
 		void Release()
@@ -178,6 +185,11 @@ namespace Effects11Util
 	// ranges in sync with its bindings.
 	struct D3D11ScopedPostFxBackup
 	{
+		D3D11ScopedPostFxBackup() = default;
+		D3D11ScopedPostFxBackup(const D3D11ScopedPostFxBackup&) = delete;
+		D3D11ScopedPostFxBackup& operator=(const D3D11ScopedPostFxBackup&) = delete;
+		~D3D11ScopedPostFxBackup() { Release(); }
+
 		static constexpr UINT kPSSRVs = 16;
 		static constexpr UINT kPSCBs = 2;
 		static constexpr UINT kCSSRVs = 2;
@@ -248,6 +260,10 @@ namespace Effects11Util
 
 		void Restore(ID3D11DeviceContext* ctx)
 		{
+			// D3D11 drops an SRV if the pass still has the same subresource bound for writing.
+			ctx->OMSetRenderTargets(kMaxRTVs, omRTVs, omDSV);
+			ctx->CSSetUnorderedAccessViews(0, 1, &csUAV0, nullptr);
+
 			ctx->IASetInputLayout(iaInputLayout);
 			ctx->IASetPrimitiveTopology(iaTopology);
 			ctx->IASetVertexBuffers(0, 1, &iaVB0, &iaVB0Stride, &iaVB0Offset);
@@ -262,13 +278,11 @@ namespace Effects11Util
 			ctx->PSSetSamplers(0, 1, &psSampler0);
 			ctx->PSSetConstantBuffers(0, kPSCBs, psCBs);
 
-			ctx->OMSetRenderTargets(kMaxRTVs, omRTVs, omDSV);
 			ctx->OMSetBlendState(omBlendState, omBlendFactor, omSampleMask);
 			ctx->OMSetDepthStencilState(omDepthStencilState, omStencilRef);
 
 			ctx->CSSetShader(cs, nullptr, 0);
 			ctx->CSSetShaderResources(0, kCSSRVs, csSRVs);
-			ctx->CSSetUnorderedAccessViews(0, 1, &csUAV0, nullptr);
 			ctx->CSSetConstantBuffers(0, kCSCBs, csCBs);
 		}
 

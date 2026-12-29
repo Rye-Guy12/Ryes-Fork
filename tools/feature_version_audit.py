@@ -1,3 +1,4 @@
+import functools
 import os
 import subprocess
 import re
@@ -22,6 +23,8 @@ DEFAULT_FEATURES_DIR = PROJECT_ROOT / "features"
 DEFAULT_FEATURE_HEADERS_DIR = PROJECT_ROOT / "src/Features"
 DEFAULT_NEXUS_BASE_URL = "https://www.nexusmods.com/skyrimspecialedition/mods/"
 DEFAULT_SHADER_TYPES = (".ini", ".hlsl", ".hlsli")
+# Core shaders can call into these, so a stale feature archive breaks compilation.
+SHADER_SOURCE_TYPES = (".hlsl", ".hlsli")
 
 # Regex patterns for feature metadata extraction (all DRY, only here)
 RE_MOD_ID = re.compile(r'MOD_ID\s*=\s*"([^"]+)"')
@@ -33,12 +36,12 @@ RE_FEATURE_SUMMARY_CPP = re.compile(r'GetFeatureSummary\s*\([^)]*\)\s*\{[^}]*?st
 RE_FEATURE_SUMMARY_CPP_MULTILINE = re.compile(r'GetFeatureSummary\s*\([^)]*\)\s*\{[^}]*?std::string description\s*=\s*((?:"[^"]*"\s*)+);\s*std::vector<std::string> keyFeatures\s*=\s*\{([^}]*)\}', re.DOTALL)
 RE_FEATURE_DESCRIPTION_DIRECT = re.compile(r'GetFeatureDescription\s*\([^)]*\)\s*\{\s*return\s*"([^"]+)";\s*\}')
 RE_IS_CORE = re.compile(r"IsCore\s*\(.*\)\s*const\s*override\s*\{\s*return true;\s*\}")
-RE_VERSION = re.compile(r"(?i)version\s*=\s*([0-9]+)-([0-9]+)-([0-9]+)")
+RE_INFO = re.compile(r"(?ims)^\ufeff?[ \t]*\[info\][^\r\n]*\r?\n(.*?)(?=^[ \t]*\[|\Z)")
+RE_VERSION = re.compile(r"(?im)^[ \t]*version[ \t]*=[ \t]*([0-9]+)-([0-9]+)-([0-9]+)")
 RE_BUMP_SUGGESTION = re.compile(r"- \*\*(.+?)\.ini\*\*: bump to `([\d-]+)`.*\[link\]\([^)]+\) ?(?:\(([^)]+)\))?")
 
 # Release-stage flags (parsed from the feature .ini [Info] section). Alpha wins over Beta.
-RE_STAGE_ALPHA = re.compile(r"(?im)^[ \t]*alpha[ \t]*=[ \t]*(\w+)")
-RE_STAGE_BETA = re.compile(r"(?im)^[ \t]*beta[ \t]*=[ \t]*(\w+)")
+RE_STAGE = re.compile(r"^[ \t]*(alpha|beta)[ \t]*=[ \t]*([a-z0-9]+)[ \t]*(?:[;#].*)?$", re.IGNORECASE)
 STAGE_TRUTHY = {"true", "1", "yes", "on"}
 STAGE_RELEASE = "release"
 STAGE_BETA = "beta"
@@ -49,7 +52,9 @@ RE_COMMIT_FEAT = re.compile(r"^feat(\(|:|\s)", re.IGNORECASE)
 RE_COMMIT_FIX = re.compile(r"^fix(\(|:|\s)", re.IGNORECASE)
 RE_COMMIT_REFACTOR = re.compile(r"^refactor(\(|:|\s)", re.IGNORECASE)
 RE_COMMIT_PERF = re.compile(r"^perf(\(|:|\s)", re.IGNORECASE)
-RE_COMMIT_BREAKING = re.compile(r"!\s*:|BREAKING CHANGE:", re.IGNORECASE)
+RE_COMMIT_BREAKING = re.compile(
+    r"\A[\w-]+(?:\([^\r\n)]*\))?![ \t]*:|^BREAKING[ -]CHANGE:", re.IGNORECASE | re.MULTILINE
+)
 RE_COMMIT_NONFUNCTIONAL = re.compile(r"^(chore|docs|style|ci|test|build|refactor|perf)(\(|:|\s)", re.IGNORECASE)
 
 # =====================
@@ -171,7 +176,18 @@ def get_feature_mod_id_from_ini(feature_dir):
     m = RE_MOD_ID.search(content)
     return m.group(1) if m else None
 
-def get_feature_ini_metadata(feature_dir_or_ini_path):
+def read_ini_at_head(ini_path):
+    try:
+        if HEAD_REF == "HEAD":
+            return Path(ini_path).read_text(encoding="utf-8-sig")
+        rel_path = os.path.relpath(ini_path, PROJECT_ROOT).replace("\\", "/")
+        return subprocess.check_output(
+            ["git", "show", f"{HEAD_REF}:{rel_path}"], cwd=PROJECT_ROOT, stderr=subprocess.DEVNULL
+        ).decode("utf-8-sig")
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return None
+
+def get_feature_ini_metadata(feature_dir_or_ini_path, content=None):
     # Accept both directory and direct INI path
     if isinstance(feature_dir_or_ini_path, (str, Path)):
         path = Path(feature_dir_or_ini_path)
@@ -184,10 +200,14 @@ def get_feature_ini_metadata(feature_dir_or_ini_path):
 
     if not ini_path:
         return {}
-    parser = configparser.ConfigParser()
+    if content is None:
+        content = read_ini_at_head(ini_path)
+        if content is None:
+            return {}
+    parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read(ini_path, encoding='utf-8')
-    except Exception:
+        parser.read_string(content.lstrip('\ufeff'))
+    except configparser.Error:
         return {}
 
     sections = [s for s in parser.sections() if s.lower() in {'info', 'nexus'}]
@@ -220,9 +240,6 @@ def get_feature_ini_metadata(feature_dir_or_ini_path):
             'description': section_items.get('nexusdescription') or section_items.get('nexus_description') or section_items.get('description'),
             'artifact_pattern': section_items.get('nexusartifactpattern') or section_items.get('nexus_artifact_pattern') or section_items.get('artifact_pattern'),
             'short_name': section_items.get('shortname') or section_items.get('short_name') or section_items.get('nexusshortname') or section_items.get('nexus_short_name'),
-            # Manual override for mods whose Nexus page has more than one MAIN-category
-            # file, where auto-resolution by "most recently uploaded" is ambiguous.
-            'file_id': section_items.get('nexusfileid') or section_items.get('nexus_file_id'),
         }
         metadata.update({k: v for k, v in section_metadata.items() if v is not None and v != ""})
         key_features = section_items.get('nexuskeyfeatures') or section_items.get('nexus_key_features') or section_items.get('key_features') or section_items.get('keyfeatures')
@@ -236,23 +253,19 @@ def get_feature_ini_metadata(feature_dir_or_ini_path):
 
     return {k: v for k, v in metadata.items() if v is not None and v != ""}
 
+def find_version(content):
+    for info in RE_INFO.finditer(content):
+        match = RE_VERSION.search(content, *info.span(1))
+        if match:
+            return match
+    return None
+
 def get_version_from_ini(ini_path, content=None):
     if content is None:
-        if HEAD_REF != "HEAD":
-            rel_path = os.path.relpath(ini_path, PROJECT_ROOT).replace("\\", "/")
-            try:
-                content = subprocess.check_output(
-                    ["git", "show", f"{HEAD_REF}:{rel_path}"], stderr=subprocess.DEVNULL
-                ).decode("utf-8")
-            except Exception:
-                return None
-        else:
-            try:
-                with open(ini_path, "r", encoding="utf-8") as f:
-                    content = f.read()
-            except Exception:
-                return None
-    m = RE_VERSION.search(content)
+        content = read_ini_at_head(ini_path)
+        if content is None:
+            return None
+    m = find_version(content)
     if m:
         return tuple(map(int, m.groups()))
     return None
@@ -268,14 +281,24 @@ def get_prior_version(ini_path, base_ref):
     except Exception:
         return None
 
+def stage_flags(lines):
+    in_info = False
+    for index, line in enumerate(lines):
+        text = line.lstrip("\ufeff").rstrip("\r\n")
+        section = re.match(r"^\s*\[([^]]+)\]", text)
+        if section:
+            in_info = section.group(1).lower() == "info"
+        elif in_info:
+            flag = RE_STAGE.match(text)
+            if flag:
+                yield index, flag.group(1).lower(), flag.group(2).lower()
+
 def stage_from_content(content):
-    """Resolve the release stage (alpha/beta/release) from .ini text. Alpha wins."""
-    m = RE_STAGE_ALPHA.search(content)
-    if m and m.group(1).strip().lower() in STAGE_TRUTHY:
-        return STAGE_ALPHA
-    m = RE_STAGE_BETA.search(content)
-    if m and m.group(1).strip().lower() in STAGE_TRUTHY:
-        return STAGE_BETA
+    """Resolve release flags from [Info]. Alpha wins over Beta."""
+    flags = {key: value for _, key, value in stage_flags(content.splitlines())}
+    for stage in (STAGE_ALPHA, STAGE_BETA):
+        if flags.get(stage) in STAGE_TRUTHY:
+            return stage
     return STAGE_RELEASE
 
 def get_stage_from_ini(ini_path, content=None):
@@ -309,12 +332,12 @@ def get_prior_stage(ini_path, base_ref):
 def remove_stage_flag(ini_path):
     """Strip the Alpha/Beta flag line(s) from an .ini (used on release promotion)."""
     try:
-        with open(ini_path, "r", encoding="utf-8") as f:
+        with open(ini_path, "r", encoding="utf-8", newline="") as f:
             lines = f.readlines()
-        new_lines = [ln for ln in lines if not (RE_STAGE_ALPHA.match(ln) or RE_STAGE_BETA.match(ln))]
-        if new_lines != lines:
-            with open(ini_path, "w", encoding="utf-8") as f:
-                f.writelines(new_lines)
+        remove = {i for i, _, _ in stage_flags(lines)}
+        if remove:
+            with open(ini_path, "w", encoding="utf-8", newline="") as f:
+                f.writelines(line for i, line in enumerate(lines) if i not in remove)
             return True
     except Exception as e:
         print(f"Error removing stage flag from {ini_path}: {e}", file=sys.stderr)
@@ -326,18 +349,63 @@ def get_changed_files(feature_path, base_ref, file_types=None):
     rel_path = str(feature_path).replace("\\", "/")
     try:
         output = subprocess.check_output(
-            ["git", "diff", "--name-status", f"{base_ref}...{HEAD_REF}", "--", rel_path],
+            ["git", "diff", "--no-renames", "--name-status", "-z", f"{base_ref}...{HEAD_REF}", "--", rel_path],
             stderr=subprocess.DEVNULL,
         ).decode("utf-8")
         changes = []
-        for line in output.splitlines():
-            status, file = line.split(maxsplit=1)
+        # NUL delimiters keep non-ASCII paths unquoted. Treat moves as a
+        # deletion and an addition so both affected packages are checked.
+        fields = output.split("\0")
+        for status, file in zip(fields[::2], fields[1::2]):
             ext = os.path.splitext(file)[1].lower()
             if ext in file_types:
                 changes.append((status, file))
         return changes
-    except Exception:
-        return []
+    except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+        sys.exit(f"Could not compare {base_ref}...{HEAD_REF} for {rel_path}: {exc}")
+
+@functools.lru_cache(maxsize=None)
+def get_stable_tags():
+    """Every stable release tag, oldest first. Hotfix lines count too: Nexus has one version list per feature."""
+    output = subprocess.check_output(["git", "tag", "--list", "v*.*.*", "--sort=creatordate"]).decode("utf-8")
+    return [tag for tag in output.split() if re.fullmatch(r"v\d+\.\d+\.\d+", tag)]
+
+def package_differs(feature_dir, revisions):
+    """Whether the feature's packaged files, its version .ini aside, differ across a git diff revision range."""
+    rel_path = os.path.relpath(feature_dir, PROJECT_ROOT).replace("\\", "/")
+    output = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", revisions, "--", rel_path]
+    ).decode("utf-8")
+    for file in filter(None, output.split("\0")):
+        parts = file.removeprefix(rel_path + "/").split("/")
+        is_version_ini = parts[:2] == ["Shaders", "Features"] and file.endswith(".ini")
+        if not is_version_ini and "Tests" not in parts and parts != ["CORE"]:
+            return True
+    return False
+
+def get_version_conflict(feature_dir, ini_path, version):
+    """The release that first shipped this version, if its files differ from HEAD_REF; else None.
+
+    Nexus keeps that first archive, because the upload skips versions it already has.
+    """
+    first_tag = next((tag for tag in get_stable_tags() if get_prior_version(ini_path, tag) == version), None)
+    return first_tag if first_tag and package_differs(feature_dir, f"{first_tag}..{HEAD_REF}") else None
+
+def next_unpublished_version(ini_path, version):
+    """The patch after the highest one any stable release shipped in this version's major.minor line."""
+    published = [get_prior_version(ini_path, tag) for tag in get_stable_tags()]
+    return (*version[:2], max(v[2] for v in (*published, version) if v and v[:2] == version[:2]) + 1)
+
+def find_stale_packages(features_dir):
+    """List (feature, version, tag) for auto-uploaded features whose version already shipped with other files."""
+    stale = []
+    for feature_dir, ini_path in feature_configs(features_dir):
+        version = get_version_from_ini(ini_path) if ini_path else None
+        if version and get_feature_ini_metadata(ini_path).get('auto_upload'):
+            tag = get_version_conflict(feature_dir, ini_path, version)
+            if tag:
+                stale.append((feature_dir.name, "-".join(map(str, version)), tag))
+    return stale
 
 def get_commits_for_file(file_path, base_ref):
     try:
@@ -429,12 +497,10 @@ def apply_version_bump(ini_path, proposed_ver_str):
             content = f.read()
 
         # Replace version = X-X-X preserving original key casing
-        new_content = re.sub(
-            r"(?i)(version\s*=\s*)[0-9]+-[0-9]+-[0-9]+",
-            lambda m: f"{m.group(1)}{proposed_ver_str}",
-            content,
-            count=1,
-        )
+        match = find_version(content)
+        if not match:
+            return False
+        new_content = content[:match.start(1)] + proposed_ver_str + content[match.end(3):]
 
         if new_content != content:
             with open(ini_path, "w", encoding="utf-8") as f:
@@ -537,7 +603,7 @@ def extract_feature_metadata(feature_headers_dir, nexus_metadata=None):
 
         # Fallback: if exact match failed, try fuzzy matching
         if not feature_dir.exists():
-            # Try to find directory by normalizing names (ScreenSpaceGI -> screen space gi)
+            # Try to find directory by normalizing names (ScreenSpaceReflections -> screen space reflections)
             normalized_name = normalize_feature_key(name)
             for candidate_dir in FEATURES_DIR.iterdir():
                 if candidate_dir.is_dir() and normalize_feature_key(candidate_dir.name) == normalized_name:
@@ -622,11 +688,8 @@ def detect_pr_base():
     print(f"Falling back to {DEFAULT_PR_BASE_REF} for PR base.", file=sys.stderr)
     return DEFAULT_PR_BASE_REF
 
-def propose_new_version(prior_version, commits, prior_stage=STAGE_RELEASE, current_stage=STAGE_RELEASE):
-    if not prior_version:
-        return None
-    major, minor, patch = prior_version
-
+def propose_new_version(prior_version, commits, prior_stage=STAGE_RELEASE, current_stage=STAGE_RELEASE, shaders_changed=False):
+    """Propose the next version; shaders_changed (feature .hlsl/.hlsli touched) forces at least a patch."""
     has_breaking = any(RE_COMMIT_BREAKING.search(c) for c in commits) if commits else False
 
     # Promotion to release: either the flag was removed (prior pre-release, now
@@ -635,6 +698,10 @@ def propose_new_version(prior_version, commits, prior_stage=STAGE_RELEASE, curre
     promoted_by_breaking = current_stage in (STAGE_ALPHA, STAGE_BETA) and has_breaking
     if promoted_by_flag or promoted_by_breaking:
         return (1, 0, 0)
+
+    if not prior_version:
+        return None
+    major, minor, patch = prior_version
 
     # Pre-release stage transitions take precedence over commit-based bumps.
     if current_stage in (STAGE_ALPHA, STAGE_BETA):
@@ -646,7 +713,7 @@ def propose_new_version(prior_version, commits, prior_stage=STAGE_RELEASE, curre
             return (0, minor + 1, 0)
         # Same stage (alpha->alpha / beta->beta): fall through to normal semver within 0.x.
 
-    if not commits:
+    if not commits and not shaders_changed:
         return None
 
     is_minor = any(RE_COMMIT_FEAT.match(c) or RE_COMMIT_BREAKING.search(c) for c in commits)
@@ -657,10 +724,41 @@ def propose_new_version(prior_version, commits, prior_stage=STAGE_RELEASE, curre
         return (major, minor + 1, 0)
     elif is_patch:
         return (major, minor, patch + 1)
-    elif is_nonfunctional_only:
+    elif is_nonfunctional_only and not shaders_changed:
+        # Nexus republishes a feature only when its version changes.
         return None
     else:
         return (major, minor, patch + 1)
+
+def feature_configs(features_dir):
+    # The PR workflow runs trusted tooling on the base checkout. The feature
+    # directories and their INIs must come from the revision being audited.
+    if HEAD_REF == "HEAD":
+        for folder in features_dir.iterdir():
+            if folder.is_dir():
+                yield folder, get_feature_ini(folder)
+        return
+
+    prefix = features_dir.relative_to(PROJECT_ROOT).as_posix()
+    try:
+        paths = subprocess.check_output(
+            ["git", "ls-tree", "-rz", "--name-only", HEAD_REF, "--", prefix],
+            cwd=PROJECT_ROOT,
+        ).decode("utf-8").split("\0")
+    except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+        sys.exit(f"Could not list {prefix} at {HEAD_REF}: {exc}")
+
+    configs = {}
+    for path in paths:
+        parts = path.split("/")
+        if len(parts) < 3 or parts[0] != prefix:
+            continue
+        folder = features_dir / parts[1]
+        configs.setdefault(folder, None)
+        if len(parts) == 5 and parts[2:4] == ["Shaders", "Features"] and parts[4].endswith(".ini"):
+            configs[folder] = PROJECT_ROOT / path
+    yield from configs.items()
+
 
 def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=False, release_ref=None):
     bump_suggestions = []
@@ -676,18 +774,13 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
     if only_changed:
         # Only packaged feature content should affect feature-version auditing.
         target_dirs = [str(FEATURES_DIR)]
-        cmd = ["git", "diff", "--name-status", f"{base_ref}...{HEAD_REF}", "--"] + target_dirs
+        cmd = ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_ref}...{HEAD_REF}", "--"] + target_dirs
         try:
-            all_changes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode("utf-8").splitlines()
-        except Exception as e:
-            print(f"Error running git diff: {e}", file=sys.stderr)
-            all_changes = []
+            all_changes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode("utf-8").split("\0")
+        except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+            sys.exit(f"Could not compare {base_ref}...{HEAD_REF}: {exc}")
 
-        for line in all_changes:
-            parts = line.split(maxsplit=1)
-            if len(parts) != 2:
-                continue
-            status, file = parts
+        for file in all_changes:
             file_parts = Path(file).parts
 
             # Case 1: features/[Feature Name]/...
@@ -709,9 +802,7 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
         # Fallback to directory name
         return ''.join(feature_dir.name.lower().split())
 
-    for feature_dir in FEATURES_DIR.iterdir():
-        if not feature_dir.is_dir():
-            continue
+    for feature_dir, ini_path in feature_configs(FEATURES_DIR):
         feature_key = get_feature_key(feature_dir, feature_meta_map)
 
         # membership check
@@ -720,12 +811,21 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
             continue
 
         meta = feature_meta_map.get(feature_key)
-        ini_path = get_feature_ini(feature_dir)
+        content = None
+        if ini_path and HEAD_REF != "HEAD":
+            rel = ini_path.relative_to(PROJECT_ROOT).as_posix()
+            try:
+                content = subprocess.check_output(
+                    ["git", "cat-file", "blob", f"{HEAD_REF}:{rel}"], cwd=PROJECT_ROOT,
+                ).decode("utf-8-sig")
+            except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+                sys.exit(f"Could not read {rel} at {HEAD_REF}: {exc}")
         # Activation-only features (e.g. Terrain Helper) opt out of version
         # auditing via `AuditVersion = false` in their .ini: all their code lives
         # in the core mod, so bumping the toggle .ini on every edit is meaningless
         # churn. Skip them entirely from bump suggestions and PR-check failures.
-        if ini_path and not get_feature_ini_metadata(ini_path).get('audit_version', True):
+        ini_metadata = get_feature_ini_metadata(ini_path, content) if ini_path else {}
+        if not ini_metadata.get('audit_version', True):
             continue
         # Use last release tag (version_ref) as the baseline for version proposals so that
         # multiple PRs between releases don't accumulate spurious bumps.
@@ -733,7 +833,7 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
         # PR-scoped prior version: used for new-feature detection and as the effective
         # current version when the PR branch is behind base_ref (non-rebased PRs).
         pr_prior_ver = get_prior_version(ini_path, base_ref) if (ini_path and version_ref != base_ref) else prior_ver
-        new_ver = get_version_from_ini(ini_path) if ini_path else None
+        new_ver = get_version_from_ini(ini_path, content) if ini_path else None
 
         # PR-scoped changes: used for change-type display and new-feature detection.
         # Only packaged files under features/ participate in feature versioning.
@@ -764,18 +864,29 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
 
         # Release stage at the version baseline vs. at HEAD; drives stage-aware proposals.
         prior_stage = get_prior_stage(ini_path, version_ref) if ini_path else STAGE_RELEASE
-        current_stage = get_stage_from_ini(ini_path) if ini_path else STAGE_RELEASE
+        current_stage = get_stage_from_ini(ini_path, content) if ini_path else STAGE_RELEASE
         has_breaking = any(RE_COMMIT_BREAKING.search(c) for c in all_commits)
         # A transition is a change of stage between the baseline and HEAD.
         stage_transition = prior_stage != current_stage
         # A breaking commit on a still-pre-release feature must also strip the flag.
         needs_flag_removal = current_stage != STAGE_RELEASE and has_breaking
 
-        proposed_ver = propose_new_version(prior_ver, all_commits, prior_stage, current_stage) if ini_path else None
+        shaders_changed = any(os.path.splitext(f)[1].lower() in SHADER_SOURCE_TYPES for _, f in release_changes)
+        proposed_ver = propose_new_version(prior_ver, all_commits, prior_stage, current_stage, shaders_changed) if ini_path else None
         # Use max(new_ver, pr_prior_ver) as the effective current version so that a version
         # bump already on base_ref (e.g. from a parallel PR) satisfies the check even when
         # the PR branch has not been rebased.
         effective_new_ver = max(new_ver, pr_prior_ver) if (new_ver and pr_prior_ver) else (new_ver or pr_prior_ver)
+        conflict_tag = None
+        target_ver = proposed_ver if stage_transition else max(filter(None, (proposed_ver, effective_new_ver)), default=None)
+        # A PR behind base_ref lacks the files of a version taken from there, so only its own changes count.
+        behind_base = not stage_transition and effective_new_ver != new_ver
+        if ini_metadata.get('auto_upload') and target_ver and (
+                not behind_base or package_differs(feature_dir, f"{base_ref}...{HEAD_REF}")):
+            conflict_tag = get_version_conflict(feature_dir, ini_path, target_ver)
+            if conflict_tag:
+                conflict_ver_str = "-".join(map(str, target_ver))
+                proposed_ver = next_unpublished_version(ini_path, target_ver)
         if stage_transition:
             # Transitions are exact-match enforced because they may legitimately lower the
             # version (e.g. release 1.x -> beta 0.2.0), which the lenient '>' check below
@@ -791,32 +902,29 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
         note = ""
         is_attention = False
 
-        # Detect new feature (all files added, ini present)
-        if changes and all(s == "A" for s, _ in changes):
-            if ini_path:
-                note = f"New feature (with ini v{new_ver_str})"
-                new_features.append((feature_dir.name, new_ver_str, bump_commit))
-                is_attention = True
-            else:
-                note = "New feature (missing ini!)"
+        # A PR that only adds shaders to an existing feature also has all-A
+        # changes. Check the base INI before classifying the feature itself.
+        if ini_path and new_ver is None and changes:
+            note = "Missing or invalid INI version"
+            if pr_prior_ver is None:
                 new_features.append((feature_dir.name, "-", bump_commit))
-                is_attention = True
-        # Detect new ini added — use pr_prior_ver (base_ref baseline) so features added
-        # earlier in the release cycle are not re-reported as new in subsequent PRs.
-        if ini_path and pr_prior_ver is None and new_ver is not None:
+            is_attention = True
+        elif ini_path and pr_prior_ver is None and new_ver is not None:
             note = f"New ini added (v{new_ver_str})"
             new_features.append((feature_dir.name, new_ver_str, bump_commit))
             is_attention = True
-        # Detect files added but ini missing
-        if not ini_path and any(s == "A" for s, _ in changes):
+        elif not ini_path and any(
+            status == "D" and Path(path).match("Shaders/Features/*.ini") for status, path in changes
+        ):
+            note = "Missing INI for an existing feature"
+            is_attention = True
+        elif not ini_path and any(s == "A" for s, _ in changes):
             note = "Files added, ini missing!"
             new_features.append((feature_dir.name, "-", bump_commit))
             is_attention = True
 
         # Detect new code added to existing feature (not entirely new since last release)
-        # Feature existed before version_ref (has non-"A" release_changes) AND has new files
-        if (not (release_changes and all(s == "A" for s, _ in release_changes)) and  # Not brand new since last release
-            release_changes and any(s == "A" for s, _ in release_changes)):  # Has new files added
+        if prior_ver is not None and any(s == "A" for s, _ in release_changes):
             # Find author of the commit that added the file (first commit touching it since version_ref)
             for status, f in release_changes:
                 if status == "A":
@@ -843,7 +951,7 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
         commit_link = ""
         if bump_commit:
             author_str = f" ({bump_author})" if bump_author else ""
-            commit_link = f"[link](https://github.com/doodlum/skyrim-community-shaders/commit/{bump_commit}){author_str}"
+            commit_link = f"[link](https://github.com/community-shaders/skyrim-community-shaders/commit/{bump_commit}){author_str}"
 
         def bold(val):
             return f"**{val}**" if is_attention and val != '' and val != '-' else val
@@ -868,9 +976,10 @@ def analyze_features(FEATURES_DIR, feature_meta_map, base_ref, only_changed=Fals
             if note:
                 feat_act["actions"].append(note)
             if needs_bump:
-                feat_act["actions"].append(f"Needs version bump to {proposed_ver_str}")
+                reason = f" ({conflict_tag} already shipped {conflict_ver_str} with different files)" if conflict_tag else ""
+                feat_act["actions"].append(f"Needs version bump to {proposed_ver_str}{reason}")
             if needs_flag_removal:
-                feat_act["actions"].append("Breaking change: promote to release (set 1-0-0, remove Alpha/Beta flag)")
+                feat_act["actions"].append(f"Breaking change: promote to release (set {proposed_ver_str}, remove Alpha/Beta flag)")
 
     return feature_analysis, bump_suggestions, new_features, new_code_features, actionable, feature_actions
 
@@ -934,7 +1043,7 @@ def format_new_features_table(new_features, feature_meta_map, get_commit_author,
             nexus_link = f"[Nexus]({meta['mod_link']})" if meta and meta['mod_link'] else ("**Missing metadata**" if not meta else "")
             author = get_commit_author(commit) if commit else None
             author_str = f" ({author})" if author else ""
-            commit_link = f"[link](https://github.com/doodlum/skyrim-community-shaders/commit/{commit}){author_str}" if commit else ""
+            commit_link = f"[link](https://github.com/community-shaders/skyrim-community-shaders/commit/{commit}){author_str}" if commit else ""
             lines.append(f"| {boldmeta(name)} | {boldmeta(ver)} | {nexus_link} | {commit_link} |")
     return lines
 
@@ -978,7 +1087,7 @@ def format_metadata_summary(feature_metadata):
 
 
 def _build_compat_bullets(feature_metadata, base_ref):
-    """Compatibility bullets for the core file_description.
+    """Compatibility bullets for the core changelog.
 
     Lists every Nexus auto_upload feature with its current mod_version,
     annotating rows whose version is unchanged from `base_ref` so users
@@ -1016,23 +1125,23 @@ def _build_compat_bullets(feature_metadata, base_ref):
     return bullets
 
 
-def build_nexus_upload_matrix(feature_metadata, core_mod_id, core_filename, core_artifact_pattern, base_ref=None, release_version=None):
+def build_nexus_upload_matrix(feature_metadata, core_mod_id, core_filename, core_artifact_pattern, base_ref=None,
+                              release_version=None, *, all_features=None):
     """Build the Nexus upload matrix.
 
-    `release_version` is the Community Shaders version being released
+    `release_version` is the Bottled Shaders version being released
     (e.g. "1.5.2"). When provided, each row gets a `file_description`
     that anchors the upload to this CS release — replacing the upstream
     "See mod description for details." default. Empty when omitted so
     the upstream default is preserved.
+
+    The core feature-version list goes in the core changelog, because Nexus
+    caps file descriptions at 255 characters.
     """
-    compat_bullets = _build_compat_bullets(feature_metadata, base_ref) if release_version else []
-    if release_version and compat_bullets:
-        core_description = (
-            f'Community Shaders {release_version} — feature versions in this release:\n'
-            + '\n'.join(compat_bullets)
-        )
-    else:
-        core_description = ''
+    # Only changed archives are uploaded, but the core changelog lists the full compatible set.
+    versions = feature_metadata if all_features is None else all_features
+    compat_bullets = _build_compat_bullets(versions, base_ref) if release_version else []
+    core_changelog = 'Feature versions in this release:\n' + '\n'.join(compat_bullets) if compat_bullets else ''
 
     rows = [
         {
@@ -1041,8 +1150,8 @@ def build_nexus_upload_matrix(feature_metadata, core_mod_id, core_filename, core
             'artifact_name': 'nexus-upload-core',
             'nexus_mod_id': core_mod_id,
             'mod_filename': core_filename,
-            'changelog': '',  # filled by workflow from GitHub release body
-            'file_description': core_description,
+            'changelog': core_changelog,  # workflow appends the GitHub release body
+            'file_description': f'Community Shaders {release_version}.' if release_version else '',
         }
     ]
     def sanitize_name(name):
@@ -1086,7 +1195,7 @@ def build_nexus_upload_matrix(feature_metadata, core_mod_id, core_filename, core
         # are skipped via check_existing once a version is on file.
         file_description = ''
         if release_version and mod_version:
-            file_description = f'{mod_filename} {mod_version} — released for Community Shaders {release_version}.'
+            file_description = f'{mod_filename} {mod_version} — released for Bottled Shaders {release_version}.'
 
         row = {
             'name': name,
@@ -1099,8 +1208,6 @@ def build_nexus_upload_matrix(feature_metadata, core_mod_id, core_filename, core
         }
         if mod_version:
             row['mod_version'] = mod_version
-        if ini_metadata.get('file_id'):
-            row['file_id'] = ini_metadata['file_id']
         if base_ref:
             feature_dir = find_feature_dir(name) or FEATURES_DIR / name
             changelog = get_feature_changelog(feature_dir, info, base_ref)
@@ -1232,7 +1339,7 @@ def generate_audit_report(
     return output
 
 def main():
-    parser = argparse.ArgumentParser(description="Feature version audit for Skyrim Community Shaders.")
+    parser = argparse.ArgumentParser(description="Feature version audit for Bottled Shaders.")
     parser.add_argument('--output', type=str, help='Output markdown filename')
     parser.add_argument('--ci', action='store_true', help='Exit 1 if actionable items found (alias for --fail-on-actionable)')
     parser.add_argument('--base', type=str, default=None, help='Base tag/branch/commit to compare against')
@@ -1240,19 +1347,29 @@ def main():
     parser.add_argument('--fail-on-actionable', action='store_true', help='Exit 1 if actionable items found (alias for --ci)')
     parser.add_argument('--pr-check', action='store_true', help='Only show actionable items for changes since base')
     parser.add_argument('--apply-bumps', action='store_true', help='Automatically apply suggested version bumps')
+    parser.add_argument('--check-published', action='store_true', help='Exit 1 if an auto-uploaded feature reuses a released version with different files')
     parser.add_argument('--export-nexus-matrix', action='store_true', help='Export a JSON Nexus upload matrix and exit')
     parser.add_argument('--matrix-output', type=str, default='nexus-matrix.json', help='Output filename for Nexus matrix JSON')
     parser.add_argument('--nexus-metadata-file', type=str, help='Optional Nexus metadata JSON file exported from nexus_mods_api')
     parser.add_argument('--all-features', action='store_true', help='Include all Nexus-capable features in export, not just version-changed ones')
     parser.add_argument('--core-mod-id', type=str, default='86492', help='Core Nexus mod ID for the generated upload matrix')
-    parser.add_argument('--core-filename', type=str, default='Community Shaders', help='Core Nexus filename for the generated upload matrix')
+    parser.add_argument('--core-filename', type=str, default='Bottled Shaders', help='Core Nexus filename for the generated upload matrix')
     parser.add_argument('--core-artifact-pattern', type=str, default='CommunityShaders-*.zip', help='Core artifact pattern for the generated upload matrix')
-    parser.add_argument('--release-version', type=str, default=None, help='Community Shaders release version (e.g. "1.5.2") used to anchor file_description on each upload row. When omitted, file_description is empty and the upstream Nexus action default ("See mod description for details.") is preserved.')
+    parser.add_argument('--release-version', type=str, default=None, help='Bottled Shaders release version (e.g. "1.5.2") used to anchor file_description on each upload row. When omitted, file_description is empty and the upstream Nexus action default ("See mod description for details.") is preserved.')
     args = parser.parse_args()
 
     global HEAD_REF
     if args.head:
         HEAD_REF = args.head
+        if args.apply_bumps and HEAD_REF != "HEAD":
+            parser.error("--apply-bumps writes the working tree and requires HEAD")
+
+    if args.check_published:
+        stale = find_stale_packages(FEATURES_DIR)
+        for name, version, tag in stale:
+            print(f"::error title=Stale Nexus package::{name} {version} already shipped in {tag} with different files, "
+                  "so Nexus keeps the old archive. Bump its .ini version and release again.")
+        sys.exit(1 if stale else 0)
 
     if args.base:
         base_ref = args.base
@@ -1276,6 +1393,11 @@ def main():
             print(f"Using release tag for version baseline: {release_ref}", file=sys.stderr)
         else:
             print("No release tag found; falling back to base_ref for version baseline.", file=sys.stderr)
+
+    for ref in (base_ref, HEAD_REF):
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options",
+                           f"{ref}^{{commit}}"], stdout=subprocess.DEVNULL).returncode:
+            parser.error(f"unknown commit: {ref}")
 
     base_date_iso = None
     base_date_human = None
@@ -1315,6 +1437,7 @@ def main():
             args.core_artifact_pattern,
             base_ref=base_ref,
             release_version=args.release_version,
+            all_features=feature_metadata,
         )
         output_path = args.matrix_output
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -1339,12 +1462,19 @@ def main():
                     applied_count += 1
 
                     fa['needs_bump'] = False
+                else:
+                    sys.exit(f"Could not update the version in {fa['ini_path']}")
 
             # Breaking-change auto-promotion: strip the Alpha/Beta flag from the ini.
             if fa.get('needs_flag_removal') and fa['ini_path']:
+                version = get_version_from_ini(fa['ini_path'])
+                if fa['needs_bump'] or not version or version < (1, 0, 0):
+                    sys.exit(f"Cannot promote {fa['name']} without a release version")
                 if remove_stage_flag(fa['ini_path']):
                     print(f"Removed Alpha/Beta flag from {fa['name']} (promoted to release)", file=sys.stderr)
                     fa['needs_flag_removal'] = False
+                else:
+                    sys.exit(f"Could not remove the release stage flag from {fa['ini_path']}")
 
         print(f"\nSuccessfully applied {applied_count} version bumps." if applied_count > 0 else "\nNo version bumps applied.", file=sys.stderr)
 

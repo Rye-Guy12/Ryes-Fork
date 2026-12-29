@@ -8,11 +8,11 @@
 #if defined(TERRAIN_BLENDING)
 Texture2D<float> DepthTexture : register(t0);  // Depth Buffer Texture (R32_FLOAT)
 #else
-Texture2D<unorm float> DepthTexture : register(t0);  // Depth Buffer Texture (R24_UNORM_X8_TYPELESS)
+Texture2D<SCENE_DEPTH_FORMAT> DepthTexture : register(t0);  // Depth Buffer Texture (R24_UNORM_X8_TYPELESS)
 #endif
-RWTexture2D<unorm float> OutputTexture : register(u0);  // Output screen-space shadow buffer (typically single-channel, 8bit)
-SamplerState PointBorderSampler : register(s0);         // A point sampler, with Wrap Mode set to Clamp-To-Border-Color (D3D12_TEXTURE_ADDRESS_MODE_BORDER), and Border Color set to "FarDepthValue" (typically zero), or some other far-depth value out of DepthBounds.
-														// If you have issues where invalid shadows are appearing from off-screen, it is likely that this sampler is not correctly setup
+RWTexture2D<unorm float2> OutputTexture : register(u0);  // Front- and back-facing screen-space shadow visibility (R8G8_UNORM)
+SamplerState PointBorderSampler : register(s0);          // A point sampler, with Wrap Mode set to Clamp-To-Border-Color (D3D12_TEXTURE_ADDRESS_MODE_BORDER), and Border Color set to "FarDepthValue" (typically zero), or some other far-depth value out of DepthBounds.
+														 // If you have issues where invalid shadows are appearing from off-screen, it is likely that this sampler is not correctly setup
 cbuffer PerFrame : register(b1)
 {
 	// Runtime data returned from BuildDispatchList():
@@ -33,6 +33,13 @@ cbuffer PerFrame : register(b1)
 	float SurfaceThickness;
 	float BilinearThreshold;
 	float ShadowContrast;
+	uint Enable;
+	uint SampleCount;
+	float MaxRayLength;
+	uint2 SettingsPad;
+
+	float4 LightProjection;  // Clip-space vector toward the light, as passed to BuildDispatchList()
+	float4 CameraData;       // (far, near, far - near, far * near)
 };
 
 [numthreads(WAVE_SIZE, 1, 1)] void main(
@@ -43,8 +50,8 @@ cbuffer PerFrame : register(b1)
 
 	parameters.LightCoordinate = LightCoordinate;
 	parameters.WaveOffset = WaveOffset;
-	parameters.FarDepthValue = 1;
-	parameters.NearDepthValue = 0;
+	parameters.FarDepthValue = FarDepthValue;
+	parameters.NearDepthValue = NearDepthValue;
 	parameters.InvDepthTextureSize = InvDepthTextureSize;
 	parameters.DepthTexture = DepthTexture;
 	parameters.OutputTexture = OutputTexture;
@@ -53,10 +60,17 @@ cbuffer PerFrame : register(b1)
 	parameters.SurfaceThickness = SurfaceThickness;
 	parameters.BilinearThreshold = BilinearThreshold;
 	parameters.ShadowContrast = ShadowContrast;
+	parameters.MaxRayLength = MaxRayLength;
+	parameters.LightProjection = LightProjection;
+	parameters.CameraData = CameraData;
 
 	parameters.DynamicRes = DynamicRes;
 
+#ifdef REVERSE_Z
+	parameters.UsePrecisionOffset = false;
+#else
 	parameters.UsePrecisionOffset = true;
+#endif
 
 	WriteScreenSpaceShadow(parameters, groupID, groupThreadID);
 }

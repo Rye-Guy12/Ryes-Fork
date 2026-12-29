@@ -1,55 +1,83 @@
 #include "Feature.h"
 
+#include "CSEditor/SceneManager/SceneManager.h"
 #include "FeatureIssues.h"
 #include "FeatureVersions.h"
+#include "Features/AtmosphericOptics.h"
 #include "Features/CSEditor.h"
+#include "Features/CameraFX.h"
+#include "Features/CapsuleShadows.h"
 #include "Features/CloudShadows.h"
+#include "Features/DeveloperTools.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
+#include "Features/ExtendedHorizon.h"
 #include "Features/ExtendedMaterials.h"
 #include "Features/ExtendedTranslucency.h"
+#include "Features/EyeShading.h"
+#include "Features/FurShells.h"
 #include "Features/GrassCollision.h"
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
+#include "Features/HairBacklighting.h"
 #include "Features/HairSpecular.h"
-#include "Features/HorizonFix.h"
+#include "Features/HeatHaze.h"
+#include "Features/HiZOcclusion.h"
 #include "Features/IBL.h"
 #include "Features/InteriorSun.h"
-#include "Features/InverseSquareLighting.h"
 #include "Features/LODBlending.h"
+#include "Features/LightBleedFix.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
+#include "Features/NightEye.h"
+#include "Features/ParticleSim.h"
 #include "Features/PerformanceOverlay.h"
-#include "Features/RemoteControl.h"
-#include "Features/RenderDoc.h"
-#include "Features/ScreenSpaceGI.h"
+#include "Features/NeuralRendering.h"
+#include "Features/PhysicalSky.h"
+#include "Features/PostProcessing.h"
+#include "Features/ProceduralLightning.h"
+#include "Features/ProceduralNightSky.h"
+#include "Features/ProceduralSun.h"
+#include "Features/RadianceCascades.h"
+#include "Features/RadianceReflections.h"
+#include "Features/RealRain.h"
+#include "Features/Rainbows.h"
+#include "Features/ReverseZ.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
+#include "Features/SnowCover.h"
+#include "Features/SnowDeformation.h"
+#include "Features/SoftBody.h"
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainHelper.h"
 #include "Features/TerrainShadows.h"
+#include "Features/TreeWind.h"
 #include "Features/TerrainVariation.h"
+#include "Features/TreeInstancing.h"
 #include "Features/UnifiedWater.h"
 #include "Features/Upscaling.h"
+#include "Features/VanillaFresnel.h"
+#include "Features/ViewAtmosphere.h"
 #include "Features/VolumetricLighting.h"
 #include "Features/VolumetricShadows.h"
+#include "Features/WaterCustomization.h"
 #include "Features/WaterEffects.h"
 #include "Features/WetnessEffects.h"
+#include "Features/WindFeature.h"
 #include "I18n/I18n.h"
 #include "Menu.h"
-#include "SettingsOverrideManager.h"
 #include "Utils/Format.h"
-#include "WeatherManager.h"
-#include "WeatherVariableRegistry.h"
 
 #include "State.h"
 #include "TruePBR.h"
+
+#include <unordered_map>
 
 void Feature::Load(json& o_json)
 {
@@ -106,7 +134,7 @@ void Feature::Load(json& o_json)
 					std::string minimalVersionString = Util::GetFormattedVersion(minimalFeatureVersion);
 
 					if (IsCore()) {
-						failedLoadedMessage = std::format("This feature is already included as part of the core Community Shaders installation. Uninstall this feature with your mod manager.");
+						failedLoadedMessage = std::format("This feature is already included as part of the core Bottled Shaders installation. Uninstall this feature with your mod manager.");
 					} else if (majorVersionMismatch) {
 						failedLoadedMessage = std::format("{} {} is too old, major version incompatibility detected. Required: {}", GetShortName(), value, minimalVersionString);
 					} else {
@@ -154,14 +182,27 @@ void Feature::Load(json& o_json)
 			logger::error("Feature has empty short name, cannot add to feature issues list");
 		}
 	} else {
+		if (!UsesMainSettings())
+			return;
+
 		// No errors, load settings now
 		if (o_json[GetName()].is_structured()) {
 			logger::info("Loading {} settings", GetName());
 			try {
 				LoadSettings(o_json[GetName()]);
 			} catch (...) {
-				logger::warn("Invalid settings for {}, using default.", GetName());
+				// Plain defaults would be saved back as the user's edits, so the layered base is tried first.
+				logger::warn("Invalid settings for {}, using its defaults and Baseline packs.", GetName());
 				RestoreDefaultSettings();
+				if (const auto* base = globals::state->GetFeatureBase(GetName())) {
+					try {
+						auto baseSettings = *base;
+						LoadSettings(baseSettings);
+					} catch (...) {
+						logger::warn("Invalid Baseline settings for {}, using default.", GetName());
+						RestoreDefaultSettings();
+					}
+				}
 			}
 		} else {
 			logger::info("Loading default settings for {}", GetName());
@@ -172,45 +213,8 @@ void Feature::Load(json& o_json)
 
 void Feature::Save(json& o_json)
 {
-	SaveSettings(o_json[GetName()]);
-}
-
-bool Feature::ValidateCache(CSimpleIniA& a_ini)
-{
-	auto name = GetName();
-	auto ini_name = GetShortName();
-
-	logger::info("Validating {}", name);
-
-	auto enabledInCache = a_ini.GetBoolValue(ini_name.c_str(), "Enabled", false);
-	if (enabledInCache && !loaded) {
-		logger::info("Feature was uninstalled");
-		return false;
-	}
-	if (!enabledInCache && loaded) {
-		logger::info("Feature was installed");
-		return false;
-	}
-
-	if (loaded) {
-		auto versionInCache = a_ini.GetValue(ini_name.c_str(), "Version");
-		if (strcmp(versionInCache, version.c_str()) != 0) {
-			logger::info("Change in version detected. Installed {} but {} in Disk Cache", version, versionInCache);
-			return false;
-		} else {
-			logger::info("Installed version and cached version match.");
-		}
-	}
-
-	logger::info("Cached feature is valid");
-	return true;
-}
-
-void Feature::WriteDiskCacheInfo(CSimpleIniA& a_ini)
-{
-	auto ini_name = GetShortName();
-	a_ini.SetBoolValue(ini_name.c_str(), "Enabled", loaded);
-	a_ini.SetValue(ini_name.c_str(), "Version", version.c_str());
+	if (UsesMainSettings())
+		SaveSettings(o_json[GetName()]);
 }
 
 /**
@@ -235,40 +239,114 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::performanceOverlay,
 		&globals::features::subsurfaceScattering,
 		&globals::features::terrainShadows,
-		&globals::features::screenSpaceGI,
+		&globals::features::radianceCascades,
+		&globals::features::radianceReflections,
 		&globals::features::skylighting,
 		&globals::features::skySync,
 		&globals::features::terrainBlending,
 		&globals::features::terrainHelper,
+		&globals::features::vanillaFresnel,
 		&globals::features::volumetricLighting,
+		&globals::features::viewAtmosphere,
+		&globals::features::waterCustomization,
+		&globals::features::eyeShading,
 		&globals::features::lodBlending,
-		&globals::features::inverseSquareLighting,
 		&globals::features::hairSpecular,
 		&globals::features::interiorSun,
 		&globals::features::terrainVariation,
 		&globals::features::ibl,
 		&globals::features::extendedTranslucency,
+		&globals::features::reverseZ,
 		&globals::features::upscaling,
-		&globals::features::renderDoc,
-		&globals::features::remoteControl,
+		&globals::features::developerTools,
+		&globals::features::hiZOcclusion,
 		&globals::features::csEditor,
+		&globals::features::sceneManager,
 		&globals::features::screenshotFeature,
 		&globals::features::linearLighting,
 		&globals::features::effects11,
+		&globals::features::realRain,
 		&globals::features::unifiedWater,
-		&globals::features::horizonFix,
+		&globals::features::extendedHorizon,
+		&globals::features::lightBleedFix,
+		&globals::features::treeWind,
+		&globals::features::wind,
 		&globals::features::exponentialHeightFog,
 		&globals::features::hdrDisplay,
-		&globals::features::skin
+		&globals::features::physicalSky,
+		&globals::features::postProcessing,
+		&globals::features::skin,
+		&globals::features::snowCover,
+		&globals::features::particleSim,
+		&globals::features::proceduralLightning,
+		&globals::features::proceduralNightSky,
+		&globals::features::proceduralSun,
+		&globals::features::heatHaze,
+		&globals::features::rainbows,
+		&globals::features::cameraFX,
+		&globals::features::capsuleShadows,
+		&globals::features::neuralRendering,
+		&globals::features::hairBacklighting,
+		&globals::features::nightEye,
+		&globals::features::softBody,
+		&globals::features::furShells,
+		&globals::features::snowDeformation,
+		&globals::features::atmosphericOptics,
+		&globals::features::treeInstancing  // last, so its Utility and Lighting geometry hooks wrap the others
 	};
 
 	return features;
 }
 
+namespace
+{
+	/** @brief The features a hook predicate selects, in feature-list order; built once, since opt-in flags are fixed. */
+	template <typename Pred>
+	std::vector<Feature*> FilterFeatureList(Pred&& a_pred)
+	{
+		std::vector<Feature*> filtered;
+		for (auto* feature : Feature::GetFeatureList())
+			if (a_pred(feature))
+				filtered.push_back(feature);
+		return filtered;
+	}
+}
+
+void Feature::ApplyDrawHooks()
+{
+	static const auto features = FilterFeatureList([](Feature* feature) { return feature->WantsDrawHook(); });
+	for (auto* feature : features)
+		if (feature->loaded)
+			feature->OnDraw();
+}
+
+bool Feature::ShouldSkipRenderPassForFeatures(const RE::BSRenderPass* a_pass)
+{
+	static const auto features = FilterFeatureList([](Feature* feature) { return feature->WantsRenderPassSkipHook(); });
+	for (auto* feature : features)
+		if (feature->loaded && feature->ShouldSkipRenderPass(a_pass))
+			return true;
+	return false;
+}
+
 Feature* Feature::FindFeatureByShortName(const std::string& shortName)
 {
+	// GetShortName() returns by value, so index once rather than allocating per feature per call.
+	static const auto featuresByShortName = [] {
+		std::unordered_map<std::string, Feature*> index;
+		for (auto* feature : GetFeatureList())
+			index.emplace(feature->GetShortName(), feature);
+		return index;
+	}();
+
+	const auto it = featuresByShortName.find(shortName);
+	return it != featuresByShortName.end() && it->second->loaded ? it->second : nullptr;
+}
+
+Feature* Feature::FindAnyFeatureByShortName(const std::string& shortName)
+{
 	for (auto* feature : GetFeatureList()) {
-		if (feature->loaded && feature->GetShortName() == shortName)
+		if (feature && feature->GetShortName() == shortName)
 			return feature;
 	}
 	return nullptr;
@@ -287,51 +365,25 @@ std::vector<std::string> Feature::GetLoadedFeatureNames()
 
 bool Feature::ToggleAtBootSetting()
 {
+	if (IsAlwaysEnabled())
+		return false;
 	auto state = globals::state;
 	const std::string featureName = GetShortName();
 	auto disabled = state->IsFeatureDisabled(featureName);
 	state->SetFeatureDisabled(featureName, !disabled);
+	state->CheckCoreSettingsChanged();
 
 	return state->IsFeatureDisabled(featureName);  // Return the new state
 }
 
-bool Feature::ReapplyOverrideSettings()
+std::string Feature::TranslateCategory(std::string_view category)
 {
-	auto overrideManager = SettingsOverrideManager::GetSingleton();
-	std::string featureName = GetShortName();
-
-	if (!overrideManager || !overrideManager->HasFeatureOverrides(featureName)) {
-		return false;
-	}
-
-	// Delete user override file to restore original override behavior
-	overrideManager->DeleteUserOverride(featureName);
-
-	// Get base settings and apply overrides fresh
-	json featureJson;
-	SaveSettings(featureJson);
-
-	// Apply overrides to the settings (without user customizations)
-	size_t appliedCount = overrideManager->ReapplyFeatureOverrides(featureName, featureJson);
-
-	if (appliedCount > 0) {
-		// Load the override settings back into the feature
-		LoadSettings(featureJson);
-		return true;
-	}
-
-	return false;
-}
-
-std::string Feature::GetDisplayCategory() const
-{
-	const auto category = GetCategory();
 	if (category == FeatureCategories::kCharacters)
 		return T("feature.category.characters", "Characters");
 	if (category == FeatureCategories::kDisplay)
 		return T("feature.category.display", "Display");
-	if (category == FeatureCategories::kGrass)
-		return T("feature.category.grass", "Grass");
+	if (category == FeatureCategories::kGrassAndFoliage)
+		return T("feature.category.grass_and_foliage", "Grass & Foliage");
 	if (category == FeatureCategories::kLandscapeAndTextures)
 		return T("feature.category.landscape_and_textures", "Landscape & Textures");
 	if (category == FeatureCategories::kLighting)
@@ -340,8 +392,12 @@ std::string Feature::GetDisplayCategory() const
 		return T("feature.category.materials", "Materials");
 	if (category == FeatureCategories::kOther)
 		return T("feature.category.other", "Other");
-	if (category == FeatureCategories::kSky)
-		return T("feature.category.sky", "Sky");
+	if (category == FeatureCategories::kPostProcessing)
+		return T("feature.category.post_processing", "Post-Processing");
+	if (category == FeatureCategories::kShadows)
+		return T("feature.category.shadows", "Shadows");
+	if (category == FeatureCategories::kSkyAndWeather)
+		return T("feature.category.sky_and_weather", "Sky & Weather");
 	if (category == FeatureCategories::kUtility)
 		return T("feature.category.utility", "Utility");
 	if (category == FeatureCategories::kWater)
@@ -368,7 +424,7 @@ void Feature::DrawUnloadedUI()
 	if (!failedLoadedMessage.empty()) {
 		// Use error color for all failure messages
 		auto& themeSettings = Menu::GetSingleton()->GetTheme();
-		ImGui::TextColored(themeSettings.StatusPalette.Error, failedLoadedMessage.c_str());
+		ImGui::TextColored(themeSettings.StatusPalette.Error, "%s", failedLoadedMessage.c_str());
 		return;
 	}
 
@@ -379,7 +435,7 @@ void Feature::DrawUnloadedUI()
 	std::string requiredVersion = Feature::GetFeatureRequiredVersion(GetShortName());
 
 	auto missingFileMessage = std::format("The {} file is missing. This feature is not installed! Version required: {}", ini_filename, requiredVersion);
-	ImGui::TextColored(themeSettings.StatusPalette.Error, missingFileMessage.c_str());
+	ImGui::TextColored(themeSettings.StatusPalette.Error, "%s", missingFileMessage.c_str());
 
 	// Also show feature summary if available
 	auto [description, keyFeatures] = GetFeatureSummary();
@@ -410,6 +466,20 @@ std::string Feature::GetFeatureRequiredVersion(const std::string& shortName)
 	}
 
 	return "unknown";
+}
+
+std::string Feature::CurrentShortName(const std::string& shortName)
+{
+	static const auto currentByLegacy = [] {
+		std::unordered_map<std::string, std::string> index;
+		for (auto* feature : GetFeatureList())
+			if (auto legacy = feature->GetLegacyNames(); !legacy.shortName.empty())
+				index.emplace(std::move(legacy.shortName), feature->GetShortName());
+		return index;
+	}();
+
+	const auto it = currentByLegacy.find(shortName);
+	return it != currentByLegacy.end() ? it->second : shortName;
 }
 
 bool Feature::IsFeatureKnown(const std::string& shortName, REL::Version* outVersion)

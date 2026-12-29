@@ -3,6 +3,8 @@
 #include "I18n/I18n.h"
 #include "Menu.h"
 #include "Menu/ThemeManager.h"
+#include "State.h"
+#include "UnifiedWater/LoadWatchdog.h"
 #include "Util.h"
 #include "Utils/VersionedRelocation.h"
 
@@ -12,6 +14,7 @@
 #include "RE/L/LoadingMenu.h"
 #include "RE/M/MapMenu.h"
 #include "RE/P/PlayerCharacter.h"
+#include "Utils/DebugSection.h"
 
 #include <imgui_internal.h>
 
@@ -75,7 +78,7 @@ namespace
 		return IsShortBranch(bytes[0]) || IsNearConditionalBranch(bytes[0], bytes[1]);
 	}
 
-	/** @brief Disables the vanilla LOD water and flow map paths that Unified Water supersedes. Irreversible, so it must only run once the mesh is validated. */
+	/** @brief Disables the vanilla LOD water and flow map paths that Unified Water supersedes. Irreversible, so it must only run once water resources are validated. */
 	bool DisableVanillaWaterLOD()
 	{
 		// DataLoaded can run more than once, and re-patching a patched branch no longer matches either encoding
@@ -103,26 +106,127 @@ namespace
 		return true;
 	}
 
+	/** @brief Hands @p object to the engine's deferred release queue, which destroys it at a safe point once the caller's references drop. */
+	void QueueDeferredRelease(RE::NiPointer<RE::NiRefObject>& object)
+	{
+		static REL::Relocation<void(RE::NiPointer<RE::NiRefObject>*)> func{ REL::RelocationID(69180, 70544) };
+		func(&object);
+	}
+
+	/** @brief Erases the entry at @p it, queueing it for deferred release as the engine's own array erase does. */
+	template <class Entry>
+	void EraseEntry(RE::BSTArray<RE::NiPointer<Entry>>& entries, typename RE::BSTArray<RE::NiPointer<Entry>>::iterator it)
+	{
+		RE::NiPointer<RE::NiRefObject> released{ it->get() };
+		QueueDeferredRelease(released);
+		entries.erase(it);
+	}
+
+	/**
+	 * @brief Removes @p entry from @p entries when the array holds its last reference, as TESWaterSystem::RemoveWater does.
+	 * @param firstNew Size of @p entries before the tile's AddWater; entries from this index on were created by it and are always removed.
+	 */
+	template <class Entry>
+	void RemoveOrphanedEntry(RE::BSTArray<RE::NiPointer<Entry>>& entries, const Entry* entry, std::uint32_t firstNew)
+	{
+		if (!entry)
+			return;
+		const auto it = std::ranges::find_if(entries, [&](const auto& candidate) { return candidate.get() == entry; });
+		if (it == entries.end())
+			return;
+		// A tile-created entry points at the tile's material, so a transient reference from another thread must not keep it listed past the tile
+		if (static_cast<std::uint32_t>(it - entries.begin()) < firstNew && entry->GetRefCount() != 1)
+			return;
+		EraseEntry(entries, it);
+	}
+
+	/** @brief The BSWaterShaderProperty on @p geometry, or nullptr when it has another shader property. */
+	RE::BSWaterShaderProperty* GetWaterShaderProperty(const RE::BSGeometry* geometry)
+	{
+		const auto prop = geometry ? geometry->GetGeometryRuntimeData().shaderProperty.get() : nullptr;
+		return prop && prop->GetRTTI() == globals::rtti::BSWaterShaderPropertyRTTI.get() ? static_cast<RE::BSWaterShaderProperty*>(prop) : nullptr;
+	}
+
+	/** @brief The water material of @p object's shape, or nullptr. */
+	RE::BSWaterShaderMaterial* GetWaterMaterial(const RE::TESWaterObject* object)
+	{
+		const auto prop = object ? GetWaterShaderProperty(object->shape.get()) : nullptr;
+		return prop ? static_cast<RE::BSWaterShaderMaterial*>(prop->GetBaseMaterial()) : nullptr;
+	}
+
+	/**
+	 * @brief Makes every entry's waterMaterial a material a water in waterObjects still owns, or evicts the entry when none does.
+	 * Entries keep a raw pointer to the creating water's material, and RemoveWater and the per-frame prune release that water without updating it.
+	 * The caller must hold TESWaterSystem::lock; the stored pointer is only compared, never dereferenced.
+	 */
+	template <class Entry>
+	void RepairSharedMaterials(const RE::TESWaterSystem* waterSystem, RE::BSTArray<RE::NiPointer<Entry>>& entries, RE::NiPointer<Entry> RE::TESWaterObject::* member)
+	{
+		for (auto index = entries.size(); index-- > 0;) {
+			const auto entry = entries[index].get();
+			if (!entry)
+				continue;
+			RE::BSWaterShaderMaterial* replacement = nullptr;
+			bool current = false;
+			for (const auto& object : waterSystem->waterObjects) {
+				if (!object || (object.get()->*member).get() != entry)
+					continue;
+				const auto material = GetWaterMaterial(object.get());
+				if (!material)
+					continue;
+				if (material == entry->waterMaterial) {
+					current = true;
+					break;
+				}
+				if (!replacement)
+					replacement = material;
+			}
+			if (current)
+				continue;
+			// A null waterMaterial faults in AddWater, so an entry with no live material is dropped
+			if (replacement)
+				entry->waterMaterial = replacement;
+			else
+				EraseEntry(entries, entries.begin() + index);
+		}
+	}
 }
 
-void UnifiedWater::DrawSettings()
+void UnifiedWater::TESWaterSystem_AddWater::thunk(RE::TESWaterSystem* waterSystem, RE::NiAVObject* water, RE::TESWaterForm* waterType, float waterHeight, const RE::BSTArray<RE::NiPointer<RE::BSMultiBoundAABB>>* multiBounds, bool noDisplacement, bool isProcedural)
 {
-	if (ImGui::TreeNodeEx(T(TKEY("debug"), "Debug"), ImGuiTreeNodeFlags_DefaultOpen)) {
-		if (ImGui::Button(T(TKEY("regenerate_flowmap"), "Regenerate Flowmap")) && flowmap) {
-			if (flowmap->RegenerateAndLoadFlowmap())
-				SetFlowmapTex();
-		}
+	RE::BSSpinLockGuard guard(waterSystem->lock);
+	RepairSharedMaterials(waterSystem, waterSystem->waterReflections, &RE::TESWaterObject::reflections);
+	RepairSharedMaterials(waterSystem, waterSystem->waterNormals, &RE::TESWaterObject::normals);
+	func(waterSystem, water, waterType, waterHeight, multiBounds, noDisplacement, isProcedural);
+}
 
-		if (ImGui::Button(T(TKEY("regenerate_caches"), "Regenerate Caches")) && waterCache)
-			waterCache->RegenerateCaches();
+void UnifiedWater::DrawDebugSection()
+{
+	Util::DebugSection section;
+	if (!section)
+		return;
 
-		ImGui::TreePop();
+	if (Util::Button(T(TKEY("regenerate_flowmap"), "Regenerate Flowmap")) && IsWaterDataReady()) {
+		if (flowmap->RegenerateAndLoadFlowmap())
+			SetFlowmapTex();
 	}
+
+	if (Util::Button(T(TKEY("regenerate_caches"), "Regenerate Caches")) && IsWaterDataReady())
+		waterCache->RegenerateCaches();
 }
 
 void UnifiedWater::DrawOverlay()
 {
-	if (!waterCache || !waterCache->IsBuildRunning() && !waterCache->HasBuildFailed())
+	CacheBuildState build;
+	if (IsWaterDataReady()) {
+		build.running = waterCache->IsBuildRunning();
+		build.failed = waterCache->HasBuildFailed();
+		build.progress = waterCache->GetBuildProgressSnapshot();
+	} else {
+		std::scoped_lock lock(stagedCacheBuildMutex);
+		build = stagedCacheBuild;
+	}
+	if (!build.running && !build.failed)
 		return;
 
 	const float scale = Util::GetUIScale();
@@ -145,13 +249,13 @@ void UnifiedWater::DrawOverlay()
 		}
 	}
 
-	const auto snapshot = waterCache->GetBuildProgressSnapshot();
+	const auto& snapshot = build.progress;
 
 	auto& themeSettings = Menu::GetSingleton()->GetTheme();
 
-	if (waterCache->IsBuildRunning()) {
+	if (build.running) {
 		auto progressTitle = T(TKEY("generating_water_cache"), "Generating Water Cache:");
-		auto percent = static_cast<float>(snapshot.completed) / static_cast<float>(snapshot.total);
+		auto percent = snapshot.total ? static_cast<float>(snapshot.completed) / static_cast<float>(snapshot.total) : 0.0f;
 		auto progressOverlay = fmt::format("{}/{} ({:2.1f}%)", snapshot.completed, snapshot.total, 100 * percent);
 
 		ImGui::SetNextWindowPos(ImVec2(pos, pos + vOffset));
@@ -163,14 +267,14 @@ void UnifiedWater::DrawOverlay()
 		ImGui::ProgressBar(percent, ImVec2(0.0f, 0.0f), progressOverlay.c_str());
 
 		ImGui::End();
-	} else if (waterCache->HasBuildFailed()) {
+	} else if (build.failed) {
 		ImGui::SetNextWindowPos(ImVec2(pos, pos + vOffset));
 		if (!ImGui::Begin("UWCacheCreationInfo", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
 			ImGui::End();
 			return;
 		}
 
-		ImGui::TextColored(themeSettings.StatusPalette.Error, T("feature.unified_water.error_water_cache_generation_failed_for_worldspaces_check", "ERROR: Water cache generation failed for %d WorldSpaces. Check installation and CommunityShaders.log"), snapshot.failed);
+		ImGui::TextColored(themeSettings.StatusPalette.Error, T("feature.unified_water.error_water_cache_generation_failed_for_worldspaces_check", "ERROR: Water cache generation failed for %d WorldSpaces. Check installation and BottledShaders.log"), snapshot.failed);
 
 		ImGui::End();
 	}
@@ -183,6 +287,12 @@ bool UnifiedWater::IsOverlayVisible() const
 
 void UnifiedWater::DataLoaded()
 {
+	if (IsWaterDataReady())
+		return;
+	{
+		std::scoped_lock lock(stagedCacheBuildMutex);
+		stagedCacheBuild = {};
+	}
 	auto args = RE::BSModelDB::DBTraits::ArgsType();
 	args.unk8 = false;
 	args.unkA = false;
@@ -199,42 +309,62 @@ void UnifiedWater::DataLoaded()
 		fail("Failed to load water mesh");
 		return;
 	}
-	if (!nif || nif->GetChildren().empty() || !nif->GetChildren().front()->AsNode() || nif->GetChildren().front()->AsNode()->GetChildren().empty()) {
+	if (!nif || nif->GetChildren().empty() || !nif->GetChildren().front() || !nif->GetChildren().front()->AsNode() || nif->GetChildren().front()->AsNode()->GetChildren().empty()) {
 		fail("Invalid water mesh hierarchy");
 		return;
 	}
-	const auto waterShape = nif->GetChildren().front()->AsNode()->GetChildren().front()->AsTriShape();
+	const auto waterChild = nif->GetChildren().front()->AsNode()->GetChildren().front();
+	const auto waterShape = waterChild ? waterChild->AsTriShape() : nullptr;
 	if (!waterShape) {
 		fail("Water mesh does not contain valid TriShape");
 		return;
 	}
-	waterMesh = RE::NiPointer(waterShape);
+	auto loadedWaterMesh = RE::NiPointer(waterShape);
 	logger::debug("[Unified Water] Water mesh loaded");
+	auto loadedWaterCache = std::make_unique<WaterCache>();
+	const LoadWatchdog watchdog;
+	uint64_t loadOrderHash = 0;
+	const bool loadOrderChanged = LoadOrderChanged(loadOrderHash);
+	auto loadedFlowmap = std::make_unique<Flowmap>(loadOrderHash);
+	if (loadOrderChanged)
+		logger::info("[Unified Water] Load order or plugin version changed, regenerating flowmap and caches");
+	const bool flowmapLoaded = loadOrderChanged ? loadedFlowmap->RegenerateAndLoadFlowmap() : loadedFlowmap->LoadOrGenerateFlowmap();
+	if (!gFlowMapSourceTex || !gFlowMapSize || !gDisplacementMeshFlowCellOffset || !gDisplacementCellTexCoordOffset || !gDisplacementMeshPos) {
+		fail("Water globals not found");
+		return;
+	}
+	if (!flowmapLoaded)
+		logger::warn("[Unified Water] Flowmap unavailable; water loads without its flow");
+	const bool cachesStarted = loadOrderChanged ? loadedWaterCache->RegenerateCaches() : loadedWaterCache->LoadOrGenerateCaches();
+	const auto updateBuildProgress = [&] {
+		CacheBuildState build;
+		build.running = loadedWaterCache->IsBuildRunning();
+		build.failed = loadedWaterCache->HasBuildFailed();
+		build.progress = loadedWaterCache->GetBuildProgressSnapshot();
+		std::scoped_lock lock(stagedCacheBuildMutex);
+		stagedCacheBuild = build;
+		return build.running;
+	};
+	while (updateBuildProgress())
+		std::this_thread::sleep_for(100ms);
+	if (!cachesStarted || !loadedWaterCache->HasCaches()) {
+		fail("Water cache initialization failed");
+		return;
+	}
+	if (loadedWaterCache->HasBuildFailed())
+		logger::warn("[Unified Water] Some worldspace caches failed to build; only those fall back to vanilla LOD");
 	if (!DisableVanillaWaterLOD()) {
 		fail("Could not disable vanilla water LOD");
 		return;
 	}
-
-	flowmap = new Flowmap();
-	waterCache = new WaterCache();
-
-	if (LoadOrderChanged()) {
-		logger::info("[Unified Water] Load order or plugin version changed, regenerating flowmap and caches");
-
-		if (flowmap->RegenerateAndLoadFlowmap())
-			SetFlowmapTex();
-
-		waterCache->RegenerateCaches();
-	} else {
-		if (flowmap->LoadOrGenerateFlowmap())
-			SetFlowmapTex();
-
-		waterCache->LoadOrGenerateCaches();
-	}
-
-	while (waterCache->IsBuildRunning()) {
-		std::this_thread::sleep_for(100ms);
-	}
+	waterMesh = std::move(loadedWaterMesh);
+	flowmap = loadedFlowmap.release();
+	waterCache = loadedWaterCache.release();
+	SetFlowmapTex();
+	failedLoadedMessage.clear();
+	waterDataReady.store(true, std::memory_order_release);
+	if (loadOrderChanged)
+		PersistLoadOrderHash(loadOrderHash);
 
 	if (!MenuOpenCloseEventHandler::Register()) {
 		logger::warn("[Unified Water] MenuOpenCloseEventHandler registration failed");
@@ -349,13 +479,13 @@ namespace
 	}
 }
 
-bool UnifiedWater::LoadOrderChanged()
+bool UnifiedWater::LoadOrderChanged(uint64_t& hash)
 {
 	auto* dataHandler = RE::TESDataHandler::GetSingleton();
 	if (!dataHandler)
 		return false;
 
-	uint64_t hash = 14695981039346656037ull;
+	hash = 14695981039346656037ull;
 
 	auto addBytes = [&](const unsigned char* p) {
 		for (; *p; ++p) {
@@ -383,6 +513,8 @@ bool UnifiedWater::LoadOrderChanged()
 	}
 
 	addBytes(reinterpret_cast<const unsigned char*>(Plugin::VERSION.string().c_str()));
+	// Raise when the cache builder changes, so caches from an older builder are made again
+	addBytes(reinterpret_cast<const unsigned char*>("cache-2"));
 
 	// Data/ root is subject to a persistent external lock while the game runs (writes
 	// fail with ERROR_SHARING_VIOLATION for the whole session). Our plugin's own
@@ -396,13 +528,15 @@ bool UnifiedWater::LoadOrderChanged()
 	const bool changed = hash != existingHash;
 	logger::debug("[Unified Water] Load order hash: computed={:#x} persisted={:#x} changed={}", hash, existingHash, changed);
 
-	if (changed) {
-		std::error_code ec;
-		std::filesystem::create_directories(path.parent_path(), ec);
-		WriteHashFile(path, hash);
-	}
-
 	return changed;
+}
+
+void UnifiedWater::PersistLoadOrderHash(uint64_t hash)
+{
+	const auto path = Util::PathHelpers::GetCommunityShaderPath() / "UWLoadOrder.hash";
+	std::error_code ec;
+	std::filesystem::create_directories(path.parent_path(), ec);
+	WriteHashFile(path, hash);
 }
 
 void UnifiedWater::SetFlowmapTex() const
@@ -430,9 +564,11 @@ void UnifiedWater::PostPostLoad()
 	stl::write_thunk_call<TESWaterSystem_InitializeWater_SetWaterShaderMaterialParams>(REL::RelocationID(31388, 32179).address() + REL::Relocate(0x360, 0x3BC));
 	stl::write_vfunc<0x4, BSWaterShaderMaterial_ComputeCRC32>(RE::VTABLE_BSWaterShaderMaterial[0]);
 
-	stl::detour_thunk<BGSTerrainBlock_Attach>(REL::RelocationID(30934, 31737));
+	stl::detour_thunk<BGSTerrainChunk_Attach>(REL::RelocationID(30934, 31737));
 
-	stl::detour_thunk<BGSTerrainBlock_Detach>(REL::RelocationID(30936, 31739));
+	stl::detour_thunk<BGSTerrainChunk_Detach>(REL::RelocationID(30936, 31739));
+
+	stl::detour_thunk<TESWaterSystem_AddWater>(REL::RelocationID(31388, 32179));
 
 	stl::detour_thunk<BGSTerrainNode_UpdateWaterMeshSubVisibility>(Util::VersionedRelocation::ResolveID(31059, 31846, 523588));
 
@@ -456,13 +592,13 @@ namespace
 	// steal each other's Normals01/02/03. Fold texture-name hashes into CRC via this side channel —
 	// never stash them in normalTexture1 (that used to null the pointer and kill BLEND_NORMALS scroll).
 	thread_local uint32_t t_waterNormalTextureHash = 0;
-	thread_local bool t_hasWaterNormalTextureHash = false;
+	// Keyed to the material the hash was computed for, so another material's CRC on this thread cannot consume it.
+	thread_local const RE::BSWaterShaderMaterial* t_pendingHashMaterial = nullptr;
 }
 
 void UnifiedWater::TESWaterSystem_InitializeWater_SetWaterShaderMaterialParams::thunk(RE::TESWaterForm* form, RE::BSWaterShaderMaterial* material)
 {
-	t_hasWaterNormalTextureHash = false;
-	t_waterNormalTextureHash = 0;
+	t_pendingHashMaterial = nullptr;
 
 	func(form, material);
 
@@ -479,22 +615,21 @@ void UnifiedWater::TESWaterSystem_InitializeWater_SetWaterShaderMaterialParams::
 	addStrToHash(form->noiseTextures[2].textureName.c_str());
 	addStrToHash(form->noiseTextures[3].textureName.c_str());
 	t_waterNormalTextureHash = hash;
-	t_hasWaterNormalTextureHash = true;
+	t_pendingHashMaterial = material;
 }
 
 int32_t UnifiedWater::BSWaterShaderMaterial_ComputeCRC32::thunk(RE::BSWaterShaderMaterial* material, uint32_t srcHash)
 {
-	if (t_hasWaterNormalTextureHash) {
+	if (t_pendingHashMaterial == material) {
 		srcHash ^= t_waterNormalTextureHash + (srcHash << 6) + (srcHash >> 2);
-		t_hasWaterNormalTextureHash = false;
-		t_waterNormalTextureHash = 0;
+		t_pendingHashMaterial = nullptr;
 	}
 	return func(material, srcHash);
 }
 
 bool UnifiedWater::IsWaterDataReady() const
 {
-	return waterCache && waterMesh;
+	return waterDataReady.load(std::memory_order_acquire);
 }
 
 bool UnifiedWater::IsExteriorWorldspaceActive() const
@@ -505,6 +640,8 @@ bool UnifiedWater::IsExteriorWorldspaceActive() const
 
 void UnifiedWater::UpdateWaterLODCull() const
 {
+	if (!IsWaterDataReady())
+		return;
 	// Only hide UW's generated LOD root, preserving child tile cull flags
 	if (gWaterLOD && *gWaterLOD) {
 		const bool cull = !IsExteriorWorldspaceActive() && !mapMenuOpen.load(std::memory_order_acquire);
@@ -592,7 +729,7 @@ void UnifiedWater::BGSTerrainNode_UpdateWaterMeshSubVisibility::thunk(const RE::
 	}
 }
 
-void UnifiedWater::BGSTerrainBlock_Attach::thunk(RE::BGSTerrainBlock* block)
+void UnifiedWater::BGSTerrainChunk_Attach::thunk(RE::BGSTerrainChunk* block)
 {
 	const auto waterSystem = RE::TESWaterSystem::GetSingleton();
 	const auto& singleton = globals::features::unifiedWater;
@@ -603,23 +740,23 @@ void UnifiedWater::BGSTerrainBlock_Attach::thunk(RE::BGSTerrainBlock* block)
 	// Keeps the backing RuntimeCache alive for as long as `built` holds pointers into it.
 	WaterCache::InstructionResult instructionResult;
 
-	if (singleton.IsWaterDataReady() && block && block->loaded && !block->attached && block->chunk && block->water) {
+	if (singleton.IsWaterDataReady() && block && block->doneLoading && !block->attached && block->chunk && block->waterNode) {
 		// Keep terrain water alive while moving it out of its owning node
-		water = RE::NiPointer<RE::BSMultiBoundNode>(block->water);
+		water = block->waterNode;
 		block->chunk->DetachChild2(water.get());
 		water->local.translate = block->chunk->local.translate;
 
 		RE::NiUpdateData updateData;
 		water->UpdateUpwardPass(updateData);
 
-		const auto node = block->node;
+		const auto node = block->terrainNode;
 		const auto lodLevel = node->GetLODLevel();
-		const auto worldSpace = block->node->manager->worldSpace;
+		const auto worldSpace = block->terrainNode->manager->worldSpace;
 
 		instructionResult = singleton.waterCache->GetInstructions(worldSpace, lodLevel, node->baseCellX, node->baseCellY);
 		const auto instructions = instructionResult.instructions;
 		if (!instructions) {
-			logger::warn("[Unified Water] No instructions found for {} chunk at {}, {}", worldSpace->GetFormEditorID(), node->baseCellX, node->baseCellY);
+			logger::debug("[Unified Water] No instructions found for {} chunk at {}, {}", worldSpace->GetFormEditorID(), node->baseCellX, node->baseCellY);
 			// Reattach the saved node before falling back to vanilla
 			block->chunk->AttachChild(water.get(), true);
 			func(block);
@@ -694,10 +831,27 @@ void UnifiedWater::BGSTerrainBlock_Attach::thunk(RE::BGSTerrainBlock* block)
 	}
 
 	for (auto& [shape, instruction] : built) {
-		waterSystem->AddWater(shape, instruction->form.ptr, instruction->waterHeight, nullptr, true, false);
+		{
+			// Held across AddWater so no other thread can reuse this tile's reflection or normals, which keep raw pointers to its material
+			RE::BSSpinLockGuard guard(waterSystem->lock);
+			// Evicting inside AddWater would shift the entry indices recorded below
+			RepairSharedMaterials(waterSystem, waterSystem->waterReflections, &RE::TESWaterObject::reflections);
+			RepairSharedMaterials(waterSystem, waterSystem->waterNormals, &RE::TESWaterObject::normals);
+			const auto firstNewReflection = waterSystem->waterReflections.size();
+			const auto firstNewNormals = waterSystem->waterNormals.size();
+			waterSystem->AddWater(shape, instruction->form.ptr, instruction->waterHeight, nullptr, true, false);
 
-		if (const auto prop = shape->GetGeometryRuntimeData().shaderProperty.get(); prop && prop->GetRTTI() == globals::rtti::BSWaterShaderPropertyRTTI.get()) {
-			const auto waterShaderProp = static_cast<RE::BSWaterShaderProperty*>(prop);
+			// Remove from WaterSystem, will manage it ourselves
+			if (!waterSystem->waterObjects.empty() && waterSystem->waterObjects.back()->shape.get() == shape) {
+				const auto reflections = waterSystem->waterObjects.back()->reflections.get();
+				const auto normals = waterSystem->waterObjects.back()->normals.get();
+				waterSystem->waterObjects.pop_back();
+				RemoveOrphanedEntry(waterSystem->waterReflections, reflections, firstNewReflection);
+				RemoveOrphanedEntry(waterSystem->waterNormals, normals, firstNewNormals);
+			}
+		}
+
+		if (const auto waterShaderProp = GetWaterShaderProperty(shape)) {
 			REX::EnumSet waterFlags = static_cast<RE::BSWaterShaderProperty::WaterFlag>(0b10000100);
 			waterFlags |= RE::BSWaterShaderProperty::WaterFlag::kUseCubemapReflections;
 			waterFlags |= RE::BSWaterShaderProperty::WaterFlag::kUseReflections;
@@ -706,14 +860,6 @@ void UnifiedWater::BGSTerrainBlock_Attach::thunk(RE::BGSTerrainBlock* block)
 			if (instruction->form.ptr->flags.any(RE::TESWaterForm::Flag::kBlendNormals))
 				waterFlags |= RE::BSWaterShaderProperty::WaterFlag::kBlendNormals;
 			waterShaderProp->waterFlags = waterFlags;
-		}
-
-		// Remove from WaterSystem, will manage it ourselves. Lock: our only direct edit to the shared list.
-		{
-			RE::BSSpinLockGuard guard(waterSystem->lock);
-			if (!waterSystem->waterObjects.empty()) {
-				waterSystem->waterObjects.pop_back();
-			}
 		}
 	}
 
@@ -725,24 +871,28 @@ void UnifiedWater::BGSTerrainBlock_Attach::thunk(RE::BGSTerrainBlock* block)
 		block->chunk->AttachChild(water.get(), true);
 		block->waterAttached = false;
 	} else {
-		block->water = nullptr;
+		block->waterNode = nullptr;
 		block->waterAttached = false;
 	}
 	waterSystem->Enable();
 }
 
-void UnifiedWater::BGSTerrainBlock_Detach::thunk(RE::BGSTerrainBlock* block)
+void UnifiedWater::BGSTerrainChunk_Detach::thunk(RE::BGSTerrainChunk* block)
 {
 	if (!block) {
 		return;
 	}
+	if (!globals::features::unifiedWater.IsWaterDataReady()) {
+		func(block);
+		return;
+	}
 
-	RE::NiPointer<RE::BSMultiBoundNode> water(block->water);
+	auto water = block->waterNode;
 	const bool wasWaterAttached = water && block->waterAttached;
 
 	// Hide UW-managed water from vanilla detach so it does not delete it
 	if (wasWaterAttached)
-		block->water = nullptr;
+		block->waterNode = nullptr;
 
 	func(block);
 
@@ -756,12 +906,12 @@ void UnifiedWater::BGSTerrainBlock_Detach::thunk(RE::BGSTerrainBlock* block)
 		if (auto waterLOD = globals::features::unifiedWater.gWaterLOD; waterLOD && *waterLOD)
 			(*waterLOD)->DetachChild(water.get());
 
-		// Park water under the detached chunk so block->water stays valid
+		// Park water under the detached chunk so block->waterNode stays valid
 		if (block->chunk) {
 			block->chunk->AttachChild(water.get(), true);
-			block->water = water.get();
+			block->waterNode = water;
 		} else {
-			block->water = nullptr;
+			block->waterNode = nullptr;
 		}
 
 		block->waterAttached = false;
@@ -769,33 +919,46 @@ void UnifiedWater::BGSTerrainBlock_Detach::thunk(RE::BGSTerrainBlock* block)
 	}
 }
 
-void UnifiedWater::BSWaterShader_SetupGeometry::thunk(RE::BSShader* waterShader, RE::BSRenderPass* pass)
+void UnifiedWater::BSWaterShader_SetupGeometry::thunk(RE::BSShader* waterShader, RE::BSRenderPass* pass, uint32_t renderFlags)
 {
 	auto& singleton = globals::features::unifiedWater;
 
-	if (singleton.IsExteriorWorldspaceActive() && singleton.flowmap && pass && pass->geometry) {
+	// Both water stages read WaterFlowmapAtlas to choose atlas or vanilla UVs and fog. Only draws whose ObjectUV and
+	// CellTexCoordOffset are rewritten below set it, so interior water keeps vanilla UVs while the atlas is loaded.
+	auto* state = globals::state;
+	constexpr auto atlas = static_cast<uint32_t>(State::ExtraShaderDescriptors::WaterFlowmapAtlas);
+	auto& descriptor = state->permutationData.ExtraShaderDescriptor;
+	descriptor &= ~atlas;
+	auto* permutationBuffer = state->permutationCB->CB();
+	auto* featureBuffer = state->featureDataCB->CB();
+	globals::d3d::context->VSSetConstantBuffers(4, 1, &permutationBuffer);
+	globals::d3d::context->VSSetConstantBuffers(6, 1, &featureBuffer);
+
+	if (singleton.IsWaterDataReady() && singleton.IsExteriorWorldspaceActive() && singleton.flowmap && pass && pass->geometry) {
+		descriptor |= atlas;
+		const int32_t flowmapWidth = std::max(singleton.flowmap->GetWidth(), 1);
+		const int32_t flowmapHeight = std::max(singleton.flowmap->GetHeight(), 1);
 		// ObjectUV.xyz below, xy contains width and height, z contains mesh scale
 		// Previously flowmap size was in x, yz contained flowmap offset for water displacement mesh
-		*singleton.gFlowMapSize = singleton.flowmap->GetWidth();                                            // ObjectUV.x
-		singleton.gDisplacementMeshFlowCellOffset->x = static_cast<float>(singleton.flowmap->GetHeight());  // ObjectUV.y
-		singleton.gDisplacementMeshFlowCellOffset->y = 1.0f - pass->geometry->local.scale;                  // ObjectUV.z (counters 1 - x in SetupGeometry)
+		*singleton.gFlowMapSize = flowmapWidth;                                             // ObjectUV.x
+		singleton.gDisplacementMeshFlowCellOffset->x = static_cast<float>(flowmapHeight);   // ObjectUV.y
+		singleton.gDisplacementMeshFlowCellOffset->y = 1.0f - pass->geometry->local.scale;  // ObjectUV.z (counters 1 - x in SetupGeometry)
 
-		if (const auto prop = pass->geometry->GetGeometryRuntimeData().shaderProperty.get(); prop && prop->GetRTTI() == globals::rtti::BSWaterShaderPropertyRTTI.get()) {
-			const auto waterShaderProp = static_cast<RE::BSWaterShaderProperty*>(prop);
+		if (const auto waterShaderProp = GetWaterShaderProperty(pass->geometry)) {
 			int32_t x, y;
 			Util::WorldToCell(pass->geometry->world.translate, x, y);
 			// CellTexCoordOffset.xyzw below - applies to non-displacement water only
 			// xy is world cell flowmap based (0,0 is corner of flow map), zw is world cell
 			// Funky maths here to counter what's being done in SetupGeometry
 			// Previously these values were relative to the 5x5 flow grid centered on the player
-			waterShaderProp->flowX = x + singleton.flowmap->GetOffsetX();                                                                   // CellTexCoordOffset.x
-			waterShaderProp->flowY = y + singleton.flowmap->GetOffsetY() + singleton.flowmap->GetWidth() - singleton.flowmap->GetHeight();  // CellTexCoordOffset.y
-			waterShaderProp->cellX = x;                                                                                                     // CellTexCoordOffset.z
-			waterShaderProp->cellY = y;                                                                                                     // CellTexCoordOffset.w
+			waterShaderProp->flowX = x + singleton.flowmap->GetOffsetX();                                 // CellTexCoordOffset.x
+			waterShaderProp->flowY = y + singleton.flowmap->GetOffsetY() + flowmapWidth - flowmapHeight;  // CellTexCoordOffset.y
+			waterShaderProp->cellX = x;                                                                   // CellTexCoordOffset.z
+			waterShaderProp->cellY = y;                                                                   // CellTexCoordOffset.w
 		}
 	}
 
-	func(waterShader, pass);
+	func(waterShader, pass, renderFlags);
 }
 
 void UnifiedWater::TESWaterSystem_UpdateDisplacementMeshPosition::thunk(RE::TESWaterSystem* waterSystem)
@@ -805,7 +968,7 @@ void UnifiedWater::TESWaterSystem_UpdateDisplacementMeshPosition::thunk(RE::TESW
 	const auto& singleton = globals::features::unifiedWater;
 	singleton.UpdateWaterLODCull();
 
-	if (!singleton.flowmap || !singleton.IsExteriorWorldspaceActive())
+	if (!singleton.IsWaterDataReady() || !singleton.IsExteriorWorldspaceActive())
 		return;
 
 	const float posX = singleton.gDisplacementMeshPos->x / 4096.0f;

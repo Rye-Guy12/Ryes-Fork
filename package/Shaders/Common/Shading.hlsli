@@ -23,6 +23,12 @@ float SpecularOcclusion(float NdotV, float alpha, float occlusion)
 	return saturate(pow(abs(NdotV + occlusion), alpha) - 1.0 + occlusion);
 }
 
+float SpecularHorizonOcclusion(float3 N, float3 V, float3 vertexNormal)
+{
+	float horizon = saturate(1.0 + 1.3 * dot(reflect(-V, N), vertexNormal));
+	return horizon * horizon;
+}
+
 // a contact shadow approximation, totally not physically correct; a riff on "Chan 2018, "Material Advances in Call of Duty: WWII" and "The Technical Art of Uncharted 4" http://advances.realtimerendering.com/other/2016/naughty_dog/NaughtyDog_TechArt_Final.pdf (microshadowing)"
 float ApproximateDirectOcculusion(float aoVisibility, float NdotL)
 {
@@ -36,7 +42,11 @@ float ApproximateDirectOcculusion(float aoVisibility, float NdotL)
 float3 ReorientNormal(float3 u, float3 t, float3 s)
 {
 	// Build the shortest-arc quaternion
-	float4 q = float4(cross(s, t), dot(s, t) + 1) / sqrt(2 * (dot(s, t) + 1));
+	float d = dot(s, t);
+	float denom = 2.0 * (d + 1.0);
+	if (denom <= EPSILON_DIVISION)
+		return normalize(u);
+	float4 q = float4(cross(s, t), d + 1.0) * rsqrt(denom);
 
 	// Rotate the normal
 	return u * (q.w * q.w - dot(q.xyz, q.xyz)) + 2 * q.xyz * dot(q.xyz, u) + 2 * q.w * cross(q.xyz, u);
@@ -48,7 +58,8 @@ float3 ReorientNormal(float3 n1, float3 n2)
 	n1 += float3(0, 0, 1);
 	n2 *= float3(-1, -1, 1);
 
-	return n1 * dot(n1, n2) / n1.z - n2;
+	float safeZ = abs(n1.z) < EPSILON_DIVISION ? (n1.z < 0.0 ? -EPSILON_DIVISION : EPSILON_DIVISION) : n1.z;
+	return n1 * dot(n1, n2) / safeZ - n2;
 }
 
 float3x3 ReconstructTBN(float3 worldPos, float3 worldNormal, float2 uv)
@@ -73,7 +84,7 @@ float3 CalculateNormalFromHeight(float height, float heightScale, float2 uv)
 	float2 dUVdy = ddy(uv);
 
 	float det = dUVdx.x * dUVdy.y - dUVdx.y * dUVdy.x;
-	if (det < EPSILON_DIVISION) {
+	if (abs(det) < EPSILON_DIVISION) {
 		return float3(0, 0, 1);  // Avoid division by zero
 	}
 

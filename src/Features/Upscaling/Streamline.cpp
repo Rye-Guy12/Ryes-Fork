@@ -1,4 +1,5 @@
 #include "Streamline.h"
+#include "Features/ReverseZ.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,8 +10,10 @@
 #include "../../Hooks.h"
 #include "../../State.h"
 #include "../../Util.h"
+#include "../../Utils/WorldCamera.h"
 #include "../Upscaling.h"
 #include "DX12SwapChain.h"
+#include "Utils/Logging.h"
 
 namespace
 {
@@ -157,7 +160,7 @@ void Streamline::LoadInterposer()
 	slSetD3DDevice = (PFun_slSetD3DDevice*)GetProcAddress(interposer, "slSetD3DDevice");
 
 	if (SL_FAILED(res, slInit(pref, sl::kSDKVersion))) {
-		logger::critical("[Streamline] Failed to initialize Streamline");
+		logger::critical("[Streamline] Failed to initialize Streamline: slInit returned {} ({})", magic_enum::enum_name(res), std::to_underlying(res));
 	} else {
 		initialized = true;
 		featureDLSS = false;
@@ -215,9 +218,9 @@ void Streamline::CheckFeatures(IDXGIAdapter* a_adapter)
 		isRTXBelow40series = IsRTXAndBelow40Series(a_adapter);
 
 		if (isRTXBelow40series)
-			logger::info("[Streamline] Older RTX GPU detected, DLSS 4.0 will be used instead of DLSS 4.5");
+			logger::info("[Streamline] Older RTX GPU detected, default presets use DLSS 4 (K) for every mode");
 		else
-			logger::info("[Streamline] Newer RTX GPU detected, DLSS 4.5 will be used instead of DLSS 4.0");
+			logger::info("[Streamline] Newer RTX GPU detected, default presets use DLSS 4 (K) up to Balanced and DLSS 4.5 (M/L) for Performance/Ultra Performance");
 	}
 
 	logger::info("[Streamline] DLSS {} available", featureDLSS ? "is" : "is not");
@@ -310,11 +313,14 @@ bool Streamline::EnsureFrameToken()
 	if (!frameChecker.IsNewFrame())
 		return frameToken != nullptr;
 
+	static Util::OnceFlag tokenErrorLogged;
 	if (SL_FAILED(result, slGetNewFrameToken(frameToken, &globals::state->frameCount))) {
-		logger::error("[Streamline] Could not get frame token: {}", magic_enum::enum_name(result));
+		if (tokenErrorLogged.First())
+			logger::error("[Streamline] Could not get frame token: {}", magic_enum::enum_name(result));
 		frameToken = nullptr;
 		return false;
 	}
+	tokenErrorLogged.Reset();
 
 	return frameToken != nullptr;
 }
@@ -335,30 +341,34 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport)
 	slConstants.cameraNear = *globals::game::cameraNear;
 	slConstants.cameraFar = *globals::game::cameraFar;
 
-	auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
-	auto cameraViewToClip = globals::game::frameBufferCached.GetCameraProjUnjittered().Transpose();
+	const auto worldCamera = Util::GetWorldCameraTransforms();
+	const auto& viewMatrix = worldCamera.viewInverse;
+	auto cameraViewToClip = worldCamera.projectionUnjittered;
 
 	slConstants.cameraMotionIncluded = sl::Boolean::eTrue;
 	slConstants.cameraPinholeOffset = { 0.f, 0.f };
 	slConstants.cameraRight = { viewMatrix._11, viewMatrix._12, viewMatrix._13 };
 	slConstants.cameraUp = { viewMatrix._21, viewMatrix._22, viewMatrix._23 };
 	slConstants.cameraFwd = { viewMatrix._31, viewMatrix._32, viewMatrix._33 };
-	slConstants.cameraPos = *(sl::float3*)&globals::game::frameBufferCached.GetCameraPosAdjust();
+	slConstants.cameraPos = { worldCamera.posAdjust.x, worldCamera.posAdjust.y, worldCamera.posAdjust.z };
 	slConstants.cameraViewToClip = *(sl::float4x4*)&cameraViewToClip;
-	slConstants.depthInverted = sl::Boolean::eFalse;
+	slConstants.depthInverted = globals::features::reverseZ.IsActive() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
 	recalculateCameraMatrices(slConstants);
 
 	auto& upscaling = globals::features::upscaling;
 	auto jitter = upscaling.jitter;
 	slConstants.jitterOffset = { -jitter.x, -jitter.y };
-	slConstants.reset = sl::Boolean::eFalse;
+	// Reset DLSS SR history on the same frame as the Neural Rendering model.
+	const bool resetForNeuralRendering = upscaling.pendingDLSSReset.exchange(false, std::memory_order_acq_rel);
+	slConstants.reset = (resetForNeuralRendering || globals::state->ShouldResetHistory()) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
 	slConstants.mvecScale = { 1.0f, 1.0f };
 	slConstants.motionVectors3D = sl::Boolean::eFalse;
 	slConstants.motionVectorsInvalidValue = FLT_MIN;
 	slConstants.orthographicProjection = sl::Boolean::eFalse;
-	slConstants.motionVectorsDilated = sl::Boolean::eFalse;
+	// EncodeTexturesCS dilates the motion vectors (fading out close to the camera), so DLSS must not dilate them again.
+	slConstants.motionVectorsDilated = sl::Boolean::eTrue;
 	slConstants.motionVectorsJittered = sl::Boolean::eFalse;
 
 	if (SL_FAILED(res, slSetConstants(slConstants, *frameToken, p_viewport))) {
@@ -425,7 +435,7 @@ void Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
 		auto renderer = globals::game::renderer;
 		auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 		D3D11_TEXTURE2D_DESC mainDesc;
-		static_cast<ID3D11Texture2D*>(main.texture)->GetDesc(&mainDesc);
+		static_cast<ID3D11Texture2D*>(REX::W32::AsReal(main.texture))->GetDesc(&mainDesc);
 		bool isHDR = mainDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM;
 		dlssOptions.colorBuffersHDR = isHDR ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 	}
@@ -454,23 +464,16 @@ void Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
 		dlssOptions.balancedPreset = customPreset.value();
 		dlssOptions.performancePreset = customPreset.value();
 		dlssOptions.ultraPerformancePreset = customPreset.value();
-	} else if (isRTXBelow40series) {
-		dlssOptions.dlaaPreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.ultraQualityPreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.qualityPreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.balancedPreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.performancePreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.ultraPerformancePreset = sl::DLSSPreset::ePresetM;
 	} else {
-		dlssOptions.dlaaPreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.ultraQualityPreset = sl::DLSSPreset::ePresetJ;
-		dlssOptions.qualityPreset = sl::DLSSPreset::ePresetM;
-		dlssOptions.balancedPreset = sl::DLSSPreset::ePresetM;
-		dlssOptions.performancePreset = sl::DLSSPreset::ePresetM;
-		dlssOptions.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
+		dlssOptions.dlaaPreset = sl::DLSSPreset::ePresetK;
+		dlssOptions.ultraQualityPreset = sl::DLSSPreset::ePresetK;
+		dlssOptions.qualityPreset = sl::DLSSPreset::ePresetK;
+		dlssOptions.balancedPreset = sl::DLSSPreset::ePresetK;
+		dlssOptions.performancePreset = isRTXBelow40series ? sl::DLSSPreset::ePresetK : sl::DLSSPreset::ePresetM;
+		dlssOptions.ultraPerformancePreset = isRTXBelow40series ? sl::DLSSPreset::ePresetK : sl::DLSSPreset::ePresetL;
 	}
 
-	dlssOptions.preExposure = 1.0f;
+	dlssOptions.preExposure = globals::state->preExposure;
 	dlssOptions.sharpness = 0.0f;
 
 	if (SL_FAILED(result, slDLSSSetOptions(p_viewport, dlssOptions))) {
@@ -483,6 +486,10 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	ID3D11Resource* mvec, ID3D11Resource* reactiveMask, ID3D11Resource* transparencyMask,
 	const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth)
 {
+	// Minimizing the window shrinks the engine's targets to 8x8, which NGX rejects (eErrorNGXFailed)
+	if (extentIn.width < 16 || extentIn.height < 16 || extentOut.width < 16 || extentOut.height < 16)
+		return;
+
 	auto context = globals::d3d::context;
 
 	sl::Resource colorInRes = { sl::ResourceType::eTex2d, colorIn, 0 };
@@ -504,11 +511,10 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 			return;
 		const sl::Result markerResult = slPCLSetMarker(marker, *frameToken);
 		if (markerResult != sl::Result::eOk) {
-			static bool markerErrorLogged[2] = { false, false };
+			static Util::OnceFlag markerErrorLogged[2];
 			const uint32_t boundedStageIndex = std::min(stageIndex, 1u);
-			if (markerErrorLogged[boundedStageIndex])
+			if (!markerErrorLogged[boundedStageIndex].First())
 				return;
-			markerErrorLogged[boundedStageIndex] = true;
 			logger::warn(
 				"[Streamline] slPCLSetMarker({}) failed: {}",
 				stageName,
@@ -543,12 +549,15 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	if (state->frameAnnotations)
 		state->EndPerfEvent();
 
-	if (evalResult != sl::Result::eOk) {
-		static bool evalErrorLogged = false;
-		if (!evalErrorLogged) {
-			evalErrorLogged = true;
+	if (evalResult == sl::Result::eWarnOutOfVRAM) {
+		// The output is still valid.
+		static Util::OnceFlag vramWarningLogged;
+		if (vramWarningLogged.First())
+			logger::warn("[Streamline] DLSS ran, but video memory is over budget");
+	} else if (evalResult != sl::Result::eOk) {
+		static Util::OnceFlag evalErrorLogged;
+		if (evalErrorLogged.First())
 			logger::error("[Streamline] slEvaluateFeature failed result={}", (int)evalResult);
-		}
 	}
 }
 
@@ -571,7 +580,7 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 
 	EvaluateDLSS(viewport,
 		a_upscalingTexture, colorOut,
-		depthTexture.texture, a_motionVectors, a_reactiveMask, a_transparencyCompositionMask,
+		REX::W32::AsReal(depthTexture.texture), a_motionVectors, a_reactiveMask, a_transparencyCompositionMask,
 		extentIn, extentOut, (uint)screenSize.x);
 }
 

@@ -3,9 +3,11 @@
 #include "Format.h"
 #include "WinApi.h"
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -19,12 +21,34 @@ struct SettingsDiffEntry
 
 namespace Util
 {
+	/** @brief Native open/save dialog settings. Filters use the Windows double-NUL format. */
+	struct FileDialogOptions
+	{
+		const wchar_t* filter = nullptr;
+		const wchar_t* extension = nullptr;
+		std::filesystem::path initial;
+		bool save = false;
+		bool multiple = false;  ///< Only applies to open dialogs.
+	};
+	struct FileDialogResult
+	{
+		std::vector<std::filesystem::path> paths;
+		uint32_t error = 0;  ///< CommDlgExtendedError; empty paths with zero error means cancellation.
+	};
+	/** @brief Opens a native file dialog without changing the working directory. */
+	FileDialogResult ShowFileDialog(const FileDialogOptions& a_options);
+
 	/**
 	 * Path construction utilities for consistent file system path handling.
 	 * Reduces repeated path construction and provides consistent path handling.
 	 */
 	namespace PathHelpers
 	{
+		/** @brief Preset library folders, relative to the CommunityShaders plugin directory. */
+		constexpr const char* kUnifiedPresetsSubdir = "Presets";
+		constexpr const char* kEffects11PresetsSubdir = "Effects11/Presets";
+		constexpr const char* kLutsSubdir = "LUTs";
+
 		/**
 		 * Gets the base Data directory path
 		 * @return Current working directory / "Data"
@@ -56,10 +80,17 @@ namespace Util
 		std::filesystem::path GetFontsPath();
 
 		/**
-		 * Gets the CommunityShaders Icons directory path
+		 * Gets the CommunityShaders Icons directory path (UI textures / glyphs).
 		 * @return Interface / "Icons"
 		 */
 		std::filesystem::path GetIconsPath();
+
+		/**
+		 * Gets the deployed icon-font directory (FA / Tabler / Game Icons + licenses).
+		 * Kept under Icons so it stays out of the user Fonts catalog.
+		 * @return Icons / "glyphs"
+		 */
+		std::filesystem::path GetIconFontsPath();
 
 		/**
 		 * Gets the CommunityShaders Cursors directory path
@@ -74,52 +105,22 @@ namespace Util
 		std::filesystem::path GetSettingsUserPath();
 
 		/**
-		 * Gets the SettingsTest.json file path
-		 * @return CommunityShaderPath / "SettingsTest.json"
-		 */
-		std::filesystem::path GetSettingsTestPath();
-
-		/**
-		 * Gets the SettingsDefault.json file path
-		 * @return CommunityShaderPath / "SettingsDefault.json"
-		 */
-		std::filesystem::path GetSettingsDefaultPath();
-
-		/**
-		 * Gets the SettingsTheme.json file path
-		 * @return CommunityShaderPath / "SettingsTheme.json"
-		 */
-		std::filesystem::path GetSettingsThemePath();
-
-		/**
 		 * Gets the Themes directory path
 		 * @return CommunityShaderPath / "Themes"
 		 */
 		std::filesystem::path GetThemesPath();
 
 		/**
+		 * Gets the LUTs directory path
+		 * @return CommunityShaderPath / "LUTs"
+		 */
+		std::filesystem::path GetLutsPath();
+
+		/**
 		 * Gets the Translations directory path for i18n locale files
 		 * @return CommunityShaderPath / "Translations"
 		 */
 		std::filesystem::path GetTranslationsPath();
-
-		/**
-		 * Gets the Overrides directory path
-		 * @return CommunityShaderPath / "Overrides"
-		 */
-		std::filesystem::path GetOverridesPath();
-
-		/**
-		 * Gets the User Overrides directory path (for user modifications to overrides)
-		 * @return CommunityShaderPath / "Overrides" / "User"
-		 */
-		std::filesystem::path GetUserOverridesPath();
-
-		/**
-		 * Gets the AppliedOverrides.json file path
-		 * @return CommunityShaderPath / "AppliedOverrides.json"
-		 */
-		std::filesystem::path GetAppliedOverridesPath();
 
 		/**
 		 * Gets the SceneSettings directory path
@@ -190,6 +191,58 @@ namespace Util
 		std::filesystem::path GetThemesRealPath();
 
 		/**
+		 * Returns the real path to the Effects11 presets library (for Explorer / create_directories).
+		 * @return  <mod_root> / "SKSE" / "Plugins" / "CommunityShaders" / "Effects11" / "Presets", or the in-game
+		 *          path when the mod root is unknown
+		 */
+		std::filesystem::path GetEffects11PresetsRealPath();
+
+		/**
+		 * Returns the real path to the unified presets library.
+		 * @return  <mod_root> / "SKSE" / "Plugins" / "CommunityShaders" / "Presets", or the in-game path when
+		 *          the mod root is unknown
+		 */
+		std::filesystem::path GetUnifiedPresetsRealPath();
+
+		/**
+		 * Returns the real path to the LUTs directory (for Explorer / file dialog initial directory).
+		 * @return  <mod_root> / "SKSE" / "Plugins" / "CommunityShaders" / "LUTs", or the in-game path when
+		 *          the mod root is unknown
+		 */
+		std::filesystem::path GetLutsRealPath();
+
+		/**
+		 * @brief Directories to scan for a CommunityShaders subfolder: the Data (VFS) path, then the mod's
+		 * real folder when distinct, since MO2 hides folders created there mid-session from the VFS.
+		 * @param relativePath Path under CommunityShaders, e.g. "Presets".
+		 */
+		std::vector<std::filesystem::path> GetCommunityShaderScanRoots(const std::filesystem::path& relativePath);
+
+		/** @brief A path as UTF-8. path::string() converts through the ANSI code page, which mangles or throws
+		 *  on names outside it, while pack ids, JSON and ImGui all carry UTF-8. */
+		std::string ToUtf8(const std::filesystem::path& path);
+		/** @brief ToUtf8 with '/' separators, for paths stored in JSON. */
+		std::string ToGenericUtf8(const std::filesystem::path& path);
+		/** @brief A path from UTF-8 text; a path built from std::string reads it in the ANSI code page. */
+		std::filesystem::path FromUtf8(std::string_view text);
+
+		/** @brief Whether a library folder or file is hidden from preset scans ('_' or '.' prefix). */
+		bool IsHiddenLibraryEntry(std::string_view name);
+		/** @brief Path overload: reads the native name, since path::string() throws outside the ANSI code page. */
+		bool IsHiddenLibraryEntry(const std::filesystem::path& name);
+
+		/** @brief Visible child folders (or files) of a CommunityShaders subfolder across every scan root; first root wins. */
+		std::vector<std::filesystem::path> ListCommunityShaderEntries(const std::filesystem::path& relativePath, bool directories);
+
+		/** @brief Folder of a unified preset pack: the first scan root holding it, else the Data (VFS) path,
+		 *  which MO2 routes to its overwrite folder. */
+		std::filesystem::path GetUnifiedPackPath(const std::string& packId);
+
+		/** @brief Every scan root's folder for a pack, Data (VFS) first. MO2 can split one pack across the
+		 *  overwrite folder and the mod's real folder, where exports land. */
+		std::vector<std::filesystem::path> GetUnifiedPackPaths(const std::string& packId);
+
+		/**
 		 * Returns the real path to the Features directory containing feature INI files.
 		 * @return  <mod_root> / "Shaders" / "Features"
 		 */
@@ -209,8 +262,8 @@ namespace Util
 		std::filesystem::path GetRealPathFromDataRelative(const std::filesystem::path& dataRelativePath);
 
 		/**
-		 * Returns the path to the Community Shaders log file in the default SKSE logging folder.
-		 * @return Documents / "My Games" / "Skyrim..." / "SKSE" / "CommunityShaders.log"
+		 * Returns the path to the plugin log file in the default SKSE logging folder.
+		 * @return Documents / "My Games" / "Skyrim..." / "SKSE" / "BottledShaders.log"
 		 */
 		std::filesystem::path GetLogPath();
 
@@ -237,7 +290,7 @@ namespace Util
 		 * @param description Human-readable description for logging
 		 * @return DeletionResult with success status and details
 		 */
-		DeletionResult SafeDelete(const std::string& path, const std::string& description);
+		DeletionResult SafeDelete(const std::filesystem::path& path, const std::string& description);
 
 		/**
 		 * Ensures a directory exists, creating it if necessary with proper error handling
@@ -245,12 +298,38 @@ namespace Util
 		 */
 		void EnsureDirectoryExists(const std::filesystem::path& path);
 
+		/** @brief Opens a file, folder or URL with its default handler, Explorer for folders. @return Whether the shell accepted it. */
+		bool OpenWithShell(const std::filesystem::path& path);
+
 		/**
 		 * Replaces Windows-invalid filename characters with underscore.
 		 * @param name Filename or path component to sanitize
 		 * @return Sanitized string safe for use as a filename
 		 */
 		std::string SanitizeFileName(std::string name);
+
+		/**
+		 * @brief Writes to a sibling temporary, then replaces the target, so a failure never leaves a truncated file.
+		 * @param context Human-readable description used in log messages
+		 * @return true when the target now holds the new contents
+		 */
+		bool WriteFileAtomically(const std::filesystem::path& path, std::string_view content, std::string_view context);
+
+		/** @brief Serializes JSON and writes it through WriteFileAtomically; a serialization failure leaves the target untouched. */
+		bool WriteJsonAtomically(const std::filesystem::path& path, const nlohmann::json& data, int indent, std::string_view context);
+
+		/**
+		 * @brief Parses a JSON file (instantiated for nlohmann::json and nlohmann::ordered_json).
+		 * @param context Human-readable description used in the log message
+		 * @param maxBytes Larger files are rejected; 0 means unbounded
+		 * @param error Receives the reason when the file exists but is rejected; untouched when it cannot be opened
+		 * @return The document, or nullopt when the file cannot be opened, is too large, or cannot be parsed
+		 */
+		template <class Json = nlohmann::json>
+		std::optional<Json> ReadJsonFile(const std::filesystem::path& path, std::string_view context, std::uintmax_t maxBytes = 0, std::string* error = nullptr);
+
+		/** @brief ReadJsonFile that also rejects documents whose root is not an object. */
+		std::optional<nlohmann::json> ReadJsonObject(const std::filesystem::path& path, std::string_view context, std::uintmax_t maxBytes = 0, std::string* error = nullptr);
 	}
 
 	/**
@@ -276,6 +355,37 @@ namespace Util
 		return result;
 	}
 
+	inline bool IsSinglePathComponent(std::string_view name)
+	{
+		return !name.empty() && name.find_first_of("/\\:") == std::string_view::npos && name != "." && name != "..";
+	}
+
+	inline std::filesystem::path JoinRelativePath(const std::filesystem::path& base, const std::filesystem::path& path)
+	{
+		if (path.is_absolute() || path.has_root_path()) {
+			throw std::invalid_argument("Path must be relative");
+		}
+		for (const auto& part : path) {
+			if (part == "..") {
+				throw std::invalid_argument("Parent path components are not allowed");
+			}
+		}
+		return base / path;
+	}
+
+	// trimmed non-empty lines, # starts a comment
+	inline void ReadConfigLines(std::istream& stream, std::vector<std::string>& lines)
+	{
+		std::string line;
+		while (std::getline(stream, line)) {
+			line = line.substr(0, line.find('#'));
+			const auto begin = line.find_first_not_of(" \t\r\n");
+			if (begin != std::string::npos) {
+				lines.push_back(line.substr(begin, line.find_last_not_of(" \t\r\n") - begin + 1));
+			}
+		}
+	}
+
 	namespace FileSystem
 	{
 		/**
@@ -288,13 +398,5 @@ namespace Util
 		 */
 		std::vector<SettingsDiffEntry> DiffJson(const nlohmann::json& userJson, const nlohmann::json& testJson, float epsilon = 0.0001f);
 
-		/**
-		 * Loads and compares two JSON files, returning a list of differences
-		 * @param userPath Path to the first JSON file (USER variant)
-		 * @param testPath Path to the second JSON file (TEST variant)
-		 * @param epsilon Tolerance for floating-point comparisons (default: 0.0001f)
-		 * @return Vector of differences between the two JSON files
-		 */
-		std::vector<SettingsDiffEntry> LoadJsonDiff(const std::filesystem::path& userPath, const std::filesystem::path& testPath, float epsilon = 0.0001f);
 	}
 }

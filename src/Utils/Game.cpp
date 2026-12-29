@@ -1,6 +1,8 @@
 #include "Game.h"
 
 #include <atomic>
+#include <cmath>
+#include <limits>
 
 #include "Globals.h"
 #include "State.h"
@@ -11,6 +13,23 @@ namespace
 	std::atomic_bool timeJumpTransitionRequested{ false };
 	std::atomic_bool gameLoadTransitionRequested{ false };
 	std::atomic_uint32_t completedCelestialTransitionGeneration{ 0 };
+
+	void ResetModelHandle(RE::ModelDBHandle& a_handle)
+	{
+		if (!a_handle)
+			return;
+
+		if (REL::Module::IsAE()) {
+			auto* entry = a_handle.get();
+			a_handle = {};
+			static REL::Relocation<void (*)(RE::ModelDBHandle::U_Entry*)> release{ REL::ID(15443) };
+			release(entry);
+		} else {
+			using Reset = RE::ModelDBHandle* (*)(RE::ModelDBHandle*, RE::ModelDBHandle::U_Entry*);
+			static REL::Relocation<Reset> reset{ REL::ID(25746) };
+			reset(&a_handle, nullptr);
+		}
+	}
 
 	void MarkCelestialTransitionComplete()
 	{
@@ -29,6 +48,30 @@ namespace
 
 namespace Util
 {
+	void ForceWeather(RE::Sky* a_sky, RE::TESWeather* a_weather, bool a_override)
+	{
+		if (!a_sky)
+			return;
+
+		a_sky->ForceWeather(a_weather, a_override);
+		if (a_sky->auroraRoot) {
+			if (a_sky->root)
+				a_sky->root->DetachChild(a_sky->auroraRoot.get());
+			a_sky->auroraRoot.reset();
+		}
+		ResetModelHandle(a_sky->auroraModel);
+
+		// Defer cloud-pass rebuilding until accumulation; render queues may still hold the current passes.
+		if (a_sky->clouds) {
+			for (const auto& cloud : a_sky->clouds->clouds) {
+				if (cloud) {
+					if (auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(cloud->GetGeometryRuntimeData().shaderProperty.get()))
+						property->lastRenderPassState = (std::numeric_limits<std::int32_t>::max)();
+				}
+			}
+		}
+	}
+
 	void SetCelestialTransitionHandlerAvailable(bool a_available)
 	{
 		celestialTransitionHandlerAvailable.store(a_available, std::memory_order_release);
@@ -186,7 +229,7 @@ namespace Util
 	{
 		static float& cameraFOVDeg = (*(float*)(REL::RelocationID(513786, 388785).address()));  // FOV degrees
 		float hFOVRad = cameraFOVDeg * (3.14159265359f / 180.0f);
-		float unitHalfWidth = tan(hFOVRad / 2);                                                                // This is same as camera frustum RL
+		float unitHalfWidth = tan(hFOVRad / 2);                                                                                                         // This is same as camera frustum RL
 		float unitHalfHeight = unitHalfWidth / ((float)globals::game::graphicsState->screenWidth / (float)globals::game::graphicsState->screenHeight);  // frustum TB
 		float vFOVRad = 2.0f * atan(unitHalfHeight);
 		return vFOVRad;
@@ -217,6 +260,63 @@ namespace Util
 		uint dispatchY = (uint)std::ceil(resolution.y / 8.0f);
 
 		return { dispatchX, dispatchY };
+	}
+
+	void ScreenRect::Include(const ScreenRect& a_other)
+	{
+		if (a_other.Empty())
+			return;
+		if (Empty()) {
+			*this = a_other;
+			return;
+		}
+		left = std::min(left, a_other.left);
+		top = std::min(top, a_other.top);
+		right = std::max(right, a_other.right);
+		bottom = std::max(bottom, a_other.bottom);
+	}
+
+	ScreenRect ProjectBoxToScreenRect(const float3& a_center, const float3& a_halfExtent, float2 a_size)
+	{
+		const auto& frameBuffer = globals::game::frameBufferCached;
+		const auto camera = frameBuffer.GetCameraPosAdjust();
+		const auto matrix = frameBuffer.GetCameraViewProjUnjittered().Transpose();
+
+		// Planes sit one pixel outside the view so jitter cannot move a rejected box on screen.
+		const float marginX = 1.f + 2.f / a_size.x, marginY = 1.f + 2.f / a_size.y;
+		uint32_t outside = 31u;
+		bool crossesEye = false;
+		float2 lower{ 1.f, 1.f }, upper{};
+		for (uint32_t corner = 0; corner < 8; ++corner) {
+			const float4 point{
+				a_center.x + (corner & 1u ? a_halfExtent.x : -a_halfExtent.x) - camera.x,
+				a_center.y + (corner & 2u ? a_halfExtent.y : -a_halfExtent.y) - camera.y,
+				a_center.z + (corner & 4u ? a_halfExtent.z : -a_halfExtent.z) - camera.z, 1.f
+			};
+			const auto clip = float4::Transform(point, matrix);
+			crossesEye |= clip.w <= 0.f;
+			if (clip.w > 0.f) {
+				const float x = clip.x / clip.w * .5f + .5f, y = .5f - clip.y / clip.w * .5f;
+				lower = { std::min(lower.x, x), std::min(lower.y, y) };
+				upper = { std::max(upper.x, x), std::max(upper.y, y) };
+			}
+			// Corner flags by plane; a plane that every corner is beyond rejects the box.
+			outside &= (clip.x < -clip.w * marginX ? 1u : 0u) | (clip.x > clip.w * marginX ? 2u : 0u) |
+			           (clip.y < -clip.w * marginY ? 4u : 0u) | (clip.y > clip.w * marginY ? 8u : 0u) | (clip.w <= 0.f ? 16u : 0u);
+		}
+		if (outside)
+			return {};
+		const float width = std::ceil(a_size.x), height = std::ceil(a_size.y);
+		if (crossesEye)
+			return { 0, 0, (uint)width, (uint)height };
+
+		// A pixel of slack covers the projection jitter.
+		return {
+			(uint)std::max(0.f, std::floor(lower.x * a_size.x) - 1.f),
+			(uint)std::max(0.f, std::floor(lower.y * a_size.y) - 1.f),
+			(uint)std::min(width, std::ceil(upper.x * a_size.x) + 1.f),
+			(uint)std::min(height, std::ceil(upper.y * a_size.y) + 1.f)
+		};
 	}
 
 	bool IsDynamicResolution()
@@ -329,6 +429,11 @@ namespace Util
 		return IsNewFrame(globals::state->frameCount);
 	}
 
+	bool GraphSampleGate::ShouldSample()
+	{
+		return ShouldSample(globals::state->frameCount);
+	}
+
 	RE::BGSTextureSet* GetSeasonalSwap(RE::BGSTextureSet* textureSet)
 	{
 		if (textureSet == nullptr) {
@@ -344,6 +449,52 @@ namespace Util
 		return textureSet;
 	}
 
+	RE::BGSTextureSet* ResolveSeasonalSwap(RE::BGSTextureSet* textureSet)
+	{
+		using GetAsShaderTextureSet = RE::BSTextureSet*(RE::BGSTextureSet*);
+		// The call in TESObjectLAND::SetupMaterial that Seasons of Skyrim redirects to its swap lookup.
+		static const auto lookUpSwap = []() -> GetAsShaderTextureSet* {
+			constexpr std::uint8_t kCallOpcode = 0xE8;  // CALL rel32
+			constexpr std::size_t kCallSize = 5;
+			if (!IsSeasonsOfSkyrimLoaded())
+				return nullptr;
+			const auto site = REL::RelocationID(18368, 18791).address() + REL::Relocate(0x172, 0x174);
+			if (*reinterpret_cast<const std::uint8_t*>(site) != kCallOpcode) {
+				logger::warn("Seasons of Skyrim land texture hook not found; LOD land keeps its unswapped textures");
+				return nullptr;
+			}
+			return reinterpret_cast<GetAsShaderTextureSet*>(site + kCallSize + *reinterpret_cast<const std::int32_t*>(site + 1));
+		}();
+
+		auto* swapped = textureSet && lookUpSwap ? lookUpSwap(textureSet) : nullptr;
+		return swapped ? static_cast<RE::BGSTextureSet*>(swapped) : textureSet;
+	}
+
+	float GetSunVisibility(const RE::Sun* a_sun)
+	{
+		if (!a_sun || !a_sun->root || !a_sun->sunBaseNode || !a_sun->sunBase)
+			return 0.0f;
+		if (a_sun->root->GetFlags().any(RE::NiAVObject::Flag::kHidden) || a_sun->sunBaseNode->GetFlags().any(RE::NiAVObject::Flag::kHidden))
+			return 0.0f;
+
+		const auto property = skyrim_cast<RE::BSSkyShaderProperty*>(a_sun->sunBase->GetGeometryRuntimeData().shaderProperty.get());
+		return property ? std::clamp(property->kBlendColor.alpha, 0.0f, 1.0f) : 0.0f;
+	}
+
+	float GetBillboardHalfTan(const RE::NiAVObject* a_billboard, const RE::NiPoint3& a_viewer, float a_fallback)
+	{
+		if (!a_billboard)
+			return a_fallback;
+
+		const auto& bound = a_billboard->worldBound;
+		const float distance = bound.center.GetDistance(a_viewer);
+		if (!std::isfinite(bound.radius) || !std::isfinite(distance) || bound.radius <= 0.0f || distance <= 0.0f)
+			return a_fallback;
+
+		// The bound sphere encloses the square billboard, so its half-width is radius / sqrt(2)
+		return bound.radius * 0.70710678f / distance;
+	}
+
 	bool IsInterior()
 	{
 		auto tes = RE::TES::GetSingleton();
@@ -357,6 +508,149 @@ namespace Util
 		return true;
 	}
 
+	std::string_view GetCurrentWorldspaceEditorID()
+	{
+		auto* tes = globals::game::tes;
+		if (!tes || tes->interiorCell) {
+			return {};
+		}
+		auto* worldSpace = tes->GetRuntimeData2().worldSpace;
+		if (!worldSpace) {
+			return {};
+		}
+		const char* name = worldSpace->GetFormEditorID();
+		if (!name) {
+			return {};
+		}
+		return name;
+	}
+
+	bool IsObjectLODTree(const char* name, const RE::BSShaderProperty* property)
+	{
+		if (!name) {
+			return false;
+		}
+		std::string_view geometryName(name);
+		constexpr std::string_view treePassThrough = "treepassthru";
+		if (geometryName.size() >= treePassThrough.size() && IEquals(geometryName.substr(0, treePassThrough.size()), treePassThrough)) {
+			return true;
+		}
+		if (!property || !property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kTwoSided)) {
+			return false;
+		}
+		// dyndolod object lod names, optionally with a -LargeRef suffix
+		constexpr std::string_view largeRef = "-LargeRef";
+		if (geometryName.size() > largeRef.size() && IEquals(geometryName.substr(geometryName.size() - largeRef.size()), largeRef)) {
+			geometryName.remove_suffix(largeRef.size());
+		}
+		constexpr std::array<std::string_view, 3> categories{ "obj", "objHD", "objpassthru" };
+		for (const auto category : categories) {
+			if (IEquals(geometryName, category)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool IsHarvestableFlora(RE::TESObjectREFR* a_ref)
+	{
+		if (!a_ref) {
+			return false;
+		}
+		auto* base = a_ref->GetObjectReference();
+		if (!base) {
+			return false;
+		}
+		switch (base->GetFormType()) {
+		case RE::FormType::Flora:
+			return true;
+		case RE::FormType::Tree:
+			return static_cast<RE::TESObjectTREE*>(base)->produceItem != nullptr;
+		default:
+			return false;
+		}
+	}
+
+	float GetFractionalGameMonth(const RE::Calendar& calendar)
+	{
+		const auto month = std::min(calendar.GetMonth(), static_cast<uint32_t>(std::size(RE::Calendar::DAYS_IN_MONTH) - 1));
+		return static_cast<float>(month) + (calendar.GetDay() - 1.0f + calendar.GetHour() / RE::Calendar::GetHoursPerDay()) / RE::Calendar::DAYS_IN_MONTH[month];
+	}
+
+	float GetPrecipitationIntensity(const RE::TESWeather* weather)
+	{
+		if (!weather || !weather->precipitationData) {
+			return 0.0f;
+		}
+		using DataID = RE::BGSShaderParticleGeometryData::DataID;
+		const float intensity = weather->precipitationData->GetSettingValue(DataID::kParticleDensity).f * weather->precipitationData->GetSettingValue(DataID::kGravityVelocity).f;
+		if (!std::isfinite(intensity)) {
+			return 0.0f;
+		}
+		return intensity;
+	}
+
+	bool IsArchitecturalModel(const RE::TESModel* model)
+	{
+		if (!model || !model->GetModel()) {
+			return false;
+		}
+		std::string path = ToLower(model->GetModel());
+		std::ranges::replace(path, '/', '\\');
+		return path.find("architecture\\") != std::string::npos || path.find("dungeons\\") != std::string::npos;
+	}
+
+	bool IsPlacedFireCandidate(RE::TESBoundObject* a_base)
+	{
+		if (!a_base) {
+			return false;
+		}
+		switch (a_base->GetFormType()) {
+		case RE::FormType::Static:
+		case RE::FormType::MovableStatic:
+		case RE::FormType::Light:
+		case RE::FormType::Activator:
+		case RE::FormType::TalkingActivator:
+		case RE::FormType::Furniture:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	RE::TESWorldSpace* GetLandDataWorldspace(RE::TESWorldSpace* worldSpace)
+	{
+		while (worldSpace && worldSpace->parentWorld && worldSpace->parentUseFlags.any(RE::TESWorldSpace::ParentUseFlag::kUseLandData))
+			worldSpace = worldSpace->parentWorld;
+		return worldSpace;
+	}
+
+	void ForEachGridCell(const std::function<void(RE::TESObjectCELL& cell, int32_t x, int32_t y)>& visit)
+	{
+		const auto tes = globals::game::tes;
+		if (!tes || !tes->gridCells)
+			return;
+		const auto& gridCells = tes->gridCells;
+		const int32_t length = static_cast<int32_t>(gridCells->length);
+		const int32_t offsetX = tes->currentGridX - (length >> 1);
+		const int32_t offsetY = tes->currentGridY - (length >> 1);
+		for (int32_t y = 0; y < length; ++y) {
+			for (int32_t x = 0; x < length; ++x) {
+				RE::TESObjectCELL* cell = nullptr;
+				if (REL::Module::IsAE() && REL::Module::IsAtLeast(SKSE::RUNTIME_SSE_1_7_99)) {
+					// Skyrim 1.7 added a shared lock around the terrain-cell map lookup, as in UnifiedWater.
+					static REL::Relocation<RE::BSReadWriteLock*> terrainCellMapLock{ REL::ID(564236) };
+					const RE::BSReadLockGuard lock(*terrainCellMapLock);
+					cell = gridCells->GetCell(x, y);
+				} else {
+					cell = gridCells->GetCell(x, y);
+				}
+				if (cell)
+					visit(*cell, x + offsetX, y + offsetY);
+			}
+		}
+	}
+
 	void WorldToCell(const RE::NiPoint2& worldPos, int32_t& x, int32_t& y)
 	{
 		x = static_cast<int32_t>(floor(worldPos.x / 4096.0f));
@@ -366,5 +660,110 @@ namespace Util
 	void WorldToCell(const RE::NiPoint3& worldPos, int32_t& x, int32_t& y)
 	{
 		WorldToCell(RE::NiPoint2(worldPos.x, worldPos.y), x, y);
+	}
+
+	std::optional<ExteriorGrid> GetExteriorGrid()
+	{
+		const auto* tes = globals::game::tes;
+		if (!tes || tes->interiorCell || !tes->GetRuntimeData2().worldSpace)
+			return std::nullopt;
+		const auto* cells = tes->gridCells;
+		if (!cells || !cells->length)
+			return std::nullopt;
+		const auto half = static_cast<int32_t>(cells->length / 2);
+		return ExteriorGrid{ tes->currentGridX - half, tes->currentGridY - half, cells->length };
+	}
+
+	const RE::TESObjectLAND* GetLoadedLand(const ExteriorGrid& a_grid, uint32_t x, uint32_t y)
+	{
+		const RE::NiPoint3 center{ (a_grid.originX + static_cast<int32_t>(x) + 0.5f) * ExteriorCellSize, (a_grid.originY + static_cast<int32_t>(y) + 0.5f) * ExteriorCellSize, 0.0f };
+		const auto* cell = globals::game::tes->GetCell(center);
+		if (!cell || !cell->IsAttached()) {
+			return nullptr;
+		}
+		const auto* land = cell->GetRuntimeData().cellLand;
+		if (!land || !land->loadedData) {
+			return nullptr;
+		}
+		return land;
+	}
+
+	void ComputeFrustumPlanes(RE::NiFrustumPlanes& out, const RE::NiFrustum& viewFrustum, const RE::NiTransform& transform, float edgePadding)
+	{
+		const __m128 forward = _mm_set_ps(0.0f, transform.rotate.entry[2][0], transform.rotate.entry[1][0], transform.rotate.entry[0][0]);
+		const __m128 up = _mm_set_ps(0.0f, transform.rotate.entry[2][1], transform.rotate.entry[1][1], transform.rotate.entry[0][1]);
+		const __m128 right = _mm_set_ps(0.0f, transform.rotate.entry[2][2], transform.rotate.entry[1][2], transform.rotate.entry[0][2]);
+		const __m128 translation = _mm_set_ps(0.0f, transform.translate.z, transform.translate.y, transform.translate.x);
+
+		const __m128 nearPoint = _mm_add_ps(translation, _mm_mul_ps(forward, _mm_set1_ps(viewFrustum.fNear)));
+		const __m128 farPoint = _mm_add_ps(translation, _mm_mul_ps(forward, _mm_set1_ps(viewFrustum.fFar)));
+
+		auto setPlane = [&](int planeIndex, __m128 normal, __m128 point) {
+			alignas(16) float components[4];
+			_mm_store_ps(components, normal);
+			out.cullingPlanes[planeIndex].normal = { components[0], components[1], components[2] };
+			out.cullingPlanes[planeIndex].constant = _mm_cvtss_f32(_mm_dp_ps(normal, point, 0x71));
+		};
+
+		setPlane(0, forward, nearPoint);
+		const __m128 backward = _mm_xor_ps(forward, _mm_set1_ps(-0.0f));
+		setPlane(1, backward, farPoint);
+
+		if (viewFrustum.bOrtho) {
+			setPlane(2, right, _mm_add_ps(translation, _mm_mul_ps(right, _mm_set1_ps(viewFrustum.fLeft))));
+			setPlane(3, _mm_xor_ps(right, _mm_set1_ps(-0.0f)), _mm_add_ps(translation, _mm_mul_ps(right, _mm_set1_ps(viewFrustum.fRight))));
+			setPlane(4, _mm_xor_ps(up, _mm_set1_ps(-0.0f)), _mm_add_ps(translation, _mm_mul_ps(up, _mm_set1_ps(viewFrustum.fTop))));
+			setPlane(5, up, _mm_add_ps(translation, _mm_mul_ps(up, _mm_set1_ps(viewFrustum.fBottom))));
+		} else {
+			// Normalize each side plane from the camera axis and frustum slope.
+			auto setSidePlane = [&](int planeIndex, __m128 axis, float slope, float forwardSign, float axisSign) {
+				const float inverseLength = 1.0f / std::sqrt(slope * slope + 1.0f);
+				const __m128 normal = _mm_add_ps(
+					_mm_mul_ps(forward, _mm_set1_ps(forwardSign * slope * inverseLength)),
+					_mm_mul_ps(axis, _mm_set1_ps(axisSign * inverseLength)));
+				setPlane(planeIndex, normal, translation);
+			};
+
+			setSidePlane(2, right, viewFrustum.fLeft, -1.0f, +1.0f);
+			setSidePlane(3, right, viewFrustum.fRight, +1.0f, -1.0f);
+			setSidePlane(4, up, viewFrustum.fTop, +1.0f, -1.0f);
+			setSidePlane(5, up, viewFrustum.fBottom, -1.0f, +1.0f);
+		}
+
+		out.activePlanes = RE::NiFrustumPlanes::ActivePlane(0x3F);
+
+		for (int planeIndex = RE::NiFrustumPlanes::Planes::kLeft; planeIndex <= RE::NiFrustumPlanes::Planes::kBottom; planeIndex++)
+			out.cullingPlanes[planeIndex].constant -= edgePadding;
+	}
+
+	bool IsSphereInFrustum(const RE::NiFrustumPlanes& frustum, const RE::NiPoint3& center, float radius)
+	{
+		return std::ranges::all_of(frustum.cullingPlanes, [&](const RE::NiPlane& plane) {
+			return plane.normal.Dot(center) - plane.constant >= -radius;
+		});
+	}
+
+	void StoreTransform3x4NoScale(DirectX::XMFLOAT3X4& Dest, const RE::NiTransform& Source)
+	{
+		//
+		// Shove a Matrix3+Point3 directly into a float[3][4] with no modifications
+		//
+		// Dest[0][#] = Source.m_Rotate.m_pEntry[0][#];
+		// Dest[0][3] = Source.m_Translate.x;
+		// Dest[1][#] = Source.m_Rotate.m_pEntry[1][#];
+		// Dest[1][3] = Source.m_Translate.x;
+		// Dest[2][#] = Source.m_Rotate.m_pEntry[2][#];
+		// Dest[2][3] = Source.m_Translate.x;
+		//
+		static_assert(sizeof(RE::NiTransform::rotate) == 3 * 3 * sizeof(float));  // NiMatrix3
+		static_assert(sizeof(RE::NiTransform::translate) == 3 * sizeof(float));   // NiPoint3
+		static_assert(offsetof(RE::NiTransform, translate) > offsetof(RE::NiTransform, rotate));
+
+		_mm_store_ps(Dest.m[0], _mm_loadu_ps(Source.rotate.entry[0]));
+		_mm_store_ps(Dest.m[1], _mm_loadu_ps(Source.rotate.entry[1]));
+		_mm_store_ps(Dest.m[2], _mm_loadu_ps(Source.rotate.entry[2]));
+		Dest.m[0][3] = Source.translate.x;
+		Dest.m[1][3] = Source.translate.y;
+		Dest.m[2][3] = Source.translate.z;
 	}
 }  // namespace Util

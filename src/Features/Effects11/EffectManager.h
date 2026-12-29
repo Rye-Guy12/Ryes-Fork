@@ -1,10 +1,17 @@
 #pragma once
 
+#include <array>
+
 #include "Effects/ENBAdaptation.h"
 #include "Effects/ENBBloom.h"
+#include "Effects/ENBDepthOfField.h"
 #include "Effects/ENBEffect.h"
 #include "Effects/ENBEffectPostPass.h"
+#include "Effects/ENBEffectPrePass.h"
 #include "Effects/ENBLens.h"
+#include "Effects/ENBSunSprite.h"
+#include "Effects/ENBUnderwater.h"
+#include "Buffer.h"
 #include "Profiler.h"
 
 enum class TimeOfDay1Index : int
@@ -44,12 +51,15 @@ public:
 		@return true only if a_output was written; false means the caller must fall back to the stock pass. */
 	bool ExecuteEffects(RE::BSGraphics::RenderTargetData& a_input, RE::BSGraphics::RenderTargetData& a_output);
 
+	void ExecutePrePassBeforeUpscaling();
+
 	// Lifecycle
 	void Initialize();
 
 	void Apply();
 	void Load();
-	void Save();
+	/** @brief Saves every effect. @return False when any write failed. */
+	bool Save();
 
 	void RegisterSettings();
 
@@ -57,11 +67,18 @@ public:
 	void UpdateCommonVariablesForEffect(Effect& effect);
 
 public:
+	ENBEffectPrePass enbEffectPrePass;
+	ENBDepthOfField enbDepthOfField;
 	ENBBloom enbBloom;
 	ENBLens enbLens;
 	ENBAdaptation enbAdaptation;
+	ENBSunSprite enbSunSprite;
 	ENBEffect enbEffect;
+	ENBUnderwater enbUnderwater;
 	ENBEffectPostPass enbEffectPostPass;
+
+	/** @brief Every preset effect, in execution order. */
+	auto AllEffects() { return std::to_array<EffectBase*>({ &enbEffectPrePass, &enbDepthOfField, &enbBloom, &enbLens, &enbAdaptation, &enbSunSprite, &enbEffect, &enbUnderwater, &enbEffectPostPass }); }
 
 	// Common resources shared across effects
 	void CreateCommonResources();
@@ -75,30 +92,50 @@ public:
 	// Copy shader resources
 	winrt::com_ptr<ID3D11VertexShader> copyVertexShader;
 	winrt::com_ptr<ID3D11PixelShader> copyPixelShader;
+	winrt::com_ptr<ID3D11PixelShader> broadcastPixelShader;  ///< CopyPS writing the source's first texel .x to every channel
 	winrt::com_ptr<ID3D11Buffer> ditherConstantBuffer;
 
 	// Color correction compute shader resources
 	winrt::com_ptr<ID3D11ComputeShader> colorCorrectionComputeShader;
+	winrt::com_ptr<ID3D11ComputeShader> colorCorrectionCopyComputeShader;
+	winrt::com_ptr<ID3D11ComputeShader> colorCorrectionInverseComputeShader;
 	winrt::com_ptr<ID3D11Buffer> colorCorrectionConstantBuffer;
+
+	// Standard-Z depth copy handed to .fx files when the scene depth is reversed
+	winrt::com_ptr<ID3D11ComputeShader> standardDepthComputeShader;
+	std::unique_ptr<Texture2D> standardDepthTexture;
+	uint32_t standardDepthFrame = 0xFFFFFFFF;
 
 	static std::string LoadShaderFile(const char* path);
 	void CreateQuadGeometry();
 	void CreateRenderStates();
 	void CreateCopyShaders();
 	void CreateColorCorrectionShader();
+	void CreateStandardDepthShader();
 
-	void RenderEffectsList();
+	/** @brief Depth SRV for .fx files: the scene depth, or a standard-Z (1 - z) copy of it when Reverse Z is active. */
+	ID3D11ShaderResourceView* GetEffectDepthSRV();
 
 	// Common variable data (updated once, applied to all effects)
 	struct CommonVariableData
 	{
 		float timer[4];
 		float weather[4];
+		float enbWeather[4];
 		float timeOfDay1[4];
 		float timeOfDay2[4];
+		float fxTimeOfDay1[4];
+		float fxTimeOfDay2[4];
 		float eNightDayFactor;
 		float eInteriorFactor;
+		float fieldOfView;
+		float tempInfo1[4];
+		float tempInfo2[4];
+		float lightParameters[4];
 	} commonData;
+	/** @brief Effective weather IDs; commonData.weather mirrors them as floats, which can't hold every form ID exactly. */
+	uint32_t currentWeatherID = 0;
+	uint32_t previousWeatherID = 0;
 	uint32_t frameCount = 0;
 
 	void UpdateCommonData();
@@ -108,7 +145,11 @@ public:
 		uint32_t useBloom = 0xFFFFFFFF;
 		uint32_t useLens = 0xFFFFFFFF;
 		uint32_t useAdaptation = 0xFFFFFFFF;
+		uint32_t useDepthOfField = 0xFFFFFFFF;
 		uint32_t usePostPass = 0xFFFFFFFF;
+		uint32_t usePrepass = 0xFFFFFFFF;
+		uint32_t useSunGlare = 0xFFFFFFFF;
+		uint32_t useUnderwater = 0xFFFFFFFF;
 
 		uint32_t enableMultipleWeathers = 0xFFFFFFFF;
 		uint32_t enableLocationWeather = 0xFFFFFFFF;
@@ -122,11 +163,15 @@ public:
 
 		uint32_t brightness = 0xFFFFFFFF;
 		uint32_t gammaCurve = 0xFFFFFFFF;
+
+		uint32_t enableRain = 0xFFFFFFFF;
 	} ids;
 
 	const CommonVariableData& GetCommonData() const { return commonData; }
+	/** @brief The weather that dominates the current blend; weather-separated edits are written to it. */
+	uint32_t GetDominantWeatherID() const { return commonData.weather[2] > 0.5f ? currentWeatherID : previousWeatherID; }
 
-	bool IsInitialized() const { return initialized; }
+	bool IsInitialized() const { return initialized && copyVertexShader && copyPixelShader; }
 
 	/** @brief True when a usable preset is present; enbeffect.fx is required, so its absence means no preset.
 		Effects11 must stay fully inert in that case, leaving the image untouched. */
@@ -138,10 +183,13 @@ public:
 	void ExecuteEffect(EffectBase& effect, uint32_t enableSettingID = 0xFFFFFFFF);
 
 	// Texture copy using pixel shader
-	void CopyTexture(ID3D11ShaderResourceView* source, ID3D11RenderTargetView* destination);
+	/** @return false if nothing was drawn (missing shaders or invalid views). pixelShader overrides the plain copy shader. */
+	bool CopyTexture(ID3D11ShaderResourceView* source, ID3D11RenderTargetView* destination, bool dither = true, ID3D11PixelShader* pixelShader = nullptr);
+
+	void CopyToMain(TextureManager::Texture& a_result);
 
 	// Color correction using compute shader
-	void ApplyColorCorrection(ID3D11UnorderedAccessView* textureUAV);
+	bool ApplyColorCorrection(ID3D11UnorderedAccessView* textureUAV, ID3D11ShaderResourceView* a_source = nullptr, bool a_inverse = false);
 
 	void ReloadShaders();
 
@@ -150,8 +198,29 @@ public:
 	std::vector<std::string> GetAllErrors() const;
 
 private:
+	uint32_t prePassBeforeUpscalingFrame = UINT32_MAX;
+
 	/** @brief Logs the resolved preset location, or why no preset is in use. */
 	void LogPresetStatus() const;
 
+	/** @brief Fills ENB tempInfo1 (cursor position, menu flag, button mask) and tempInfo2 (last left/right click). */
+	void UpdateCursorData();
+	/** @brief Fills ENB LightParameters with the sun's position in this frame's world view, in NDC (xy, -1..1, y up), and visibility (w). */
+	void UpdateLightParameters();
+	/** @brief True if the effect is compiled and its enable setting (if any) is on. */
+	bool WillEffectRun(EffectBase& effect, uint32_t enableSettingID);
+	/**
+	 * @brief Feeds the engine's adapted-luminance history, which the skipped vanilla HDR pass would have set.
+	 * The character light (Lighting t11) and blood splatter sample it; without it t11 keeps a stale binding.
+	 * @param adaptation The preset's adaptation this frame, or nullptr to publish a neutral 1.0.
+	 */
+	void PublishAdaptedLuminance(ID3D11ShaderResourceView* adaptation);
+
 	bool initialized = false;
+
+	RE::TESWeather* cachedLastWeather = nullptr;
+	float averageFps = 60.0f;
+	float cursorPosition[2] = { 0.5f, 0.5f };
+	float lastLeftClick[2] = { 0.5f, 0.5f };
+	float lastRightClick[2] = { 0.5f, 0.5f };
 };

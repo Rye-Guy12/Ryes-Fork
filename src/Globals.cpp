@@ -1,52 +1,84 @@
 #include "Globals.h"
 
+#include "CSEditor/SceneManager/SceneManager.h"
+#include "CSEditor/SceneManager/SceneSettingsManager.h"
 #include "Deferred.h"
+#include "Features/AtmosphericOptics.h"
+#include "Features/CSEditor.h"
+#include "Features/CameraFX.h"
+#include "Features/CapsuleShadows.h"
 #include "Features/CloudShadows.h"
+#include "Features/DeveloperTools.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
+#include "Features/ExtendedHorizon.h"
 #include "Features/ExtendedMaterials.h"
 #include "Features/ExtendedTranslucency.h"
+#include "Features/EyeShading.h"
+#include "Features/FurShells.h"
 #include "Features/GrassCollision.h"
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
+#include "Features/HairBacklighting.h"
 #include "Features/HairSpecular.h"
-#include "Features/HorizonFix.h"
+#include "Features/HeatHaze.h"
+#include "Features/HiZOcclusion.h"
 #include "Features/IBL.h"
 #include "Features/InteriorSun.h"
-#include "Features/InverseSquareLighting.h"
 #include "Features/LODBlending.h"
+#include "Features/LightBleedFix.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
+#include "Features/NightEye.h"
+#include "Features/ParticleSim.h"
 #include "Features/PerformanceOverlay.h"
+#include "Features/NeuralRendering.h"
+#include "Features/PhysicalSky.h"
+#include "Features/PostProcessing.h"
+#include "Features/ProceduralLightning.h"
+#include "Features/ProceduralNightSky.h"
+#include "Features/ProceduralSun.h"
+#include "Features/RadianceCascades.h"
+#include "Features/RadianceReflections.h"
+#include "Features/RealRain.h"
+#include "Features/Rainbows.h"
 #include "Features/RemoteControl.h"
 #include "Features/RenderDoc.h"
-#include "Features/ScreenSpaceGI.h"
+#include "Features/ReverseZ.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
+#include "Features/SnowCover.h"
+#include "Features/SnowDeformation.h"
+#include "Features/SoftBody.h"
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainHelper.h"
 #include "Features/TerrainShadows.h"
+#include "Features/TreeWind.h"
 #include "Features/TerrainVariation.h"
+#include "Features/TreeInstancing.h"
 #include "Features/UnifiedWater.h"
 #include "Features/Upscaling.h"
+#include "Features/VanillaFresnel.h"
+#include "Features/ViewAtmosphere.h"
 #include "Features/VolumetricLighting.h"
 #include "Features/VolumetricShadows.h"
+#include "Features/WaterCustomization.h"
 #include "Features/WaterEffects.h"
-#include "Features/CSEditor.h"
 #include "Features/WetnessEffects.h"
+#include "Features/WindFeature.h"
+#include "HiZPyramid.h"
 #include "Menu.h"
-#include "SceneSettingsManager.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "TerrainHeightMap.h"
 #include "TruePBR.h"
 #include "Utils/Game.h"
-#include "WeatherManager.h"
 
 namespace globals
 {
@@ -62,19 +94,24 @@ namespace globals
 		CloudShadows cloudShadows{};
 		DynamicCubemaps dynamicCubemaps{};
 		VolumetricShadows volumetricShadows{};
+		ExtendedHorizon extendedHorizon{};
 		ExtendedMaterials extendedMaterials{};
 		GrassCollision grassCollision{};
 		GrassLighting grassLighting{};
 		GrassOptimizations grassOptimizations{};
+		TreeInstancing treeInstancing{};
 		IBL ibl{};
 		LightLimitFix lightLimitFix{};
 		LinearLighting linearLighting{};
 		LODBlending lodBlending{};
 		HairSpecular hairSpecular{};
-		HorizonFix horizonFix{};
+		HiZOcclusion hiZOcclusion{};
+		LightBleedFix lightBleedFix{};
 		InteriorSun interiorSun{};
-		InverseSquareLighting inverseSquareLighting{};
-		ScreenSpaceGI screenSpaceGI{};
+		PhysicalSky physicalSky{};
+		RealRain realRain{};
+		RadianceCascades radianceCascades{};
+		RadianceReflections radianceReflections{};
 		ScreenSpaceShadows screenSpaceShadows{};
 		Skylighting skylighting{};
 		TerrainVariation terrainVariation{};
@@ -83,22 +120,48 @@ namespace globals
 		TerrainBlending terrainBlending{};
 		TerrainHelper terrainHelper{};
 		TerrainShadows terrainShadows{};
+		TreeWind treeWind{};
 		UnifiedWater unifiedWater{};
+		VanillaFresnel vanillaFresnel{};
 		VolumetricLighting volumetricLighting{};
+		ViewAtmosphere viewAtmosphere{};
+		WaterCustomization waterCustomization{};
+		EyeShading eyeShading{};
 		WaterEffects waterEffects{};
 		PerformanceOverlay performanceOverlay{};
 		WetnessEffects wetnessEffects{};
+		WindFeature wind{};
 		ExtendedTranslucency extendedTranslucency{};
+		ReverseZ reverseZ{};
 		Upscaling upscaling{};
 		HDRDisplay hdrDisplay{};
 		Effects11 effects11{};
+		DeveloperTools developerTools{};
 		RenderDoc renderDoc{};
 		RemoteControl remoteControl{};
 		ScreenshotFeature screenshotFeature{};
 		CSEditor csEditor{};
 		ExponentialHeightFog exponentialHeightFog{};
 		TruePBR truePBR{};
+		PostProcessing postProcessing{};
 		Skin skin{};
+		SnowCover snowCover{};
+		SoftBody softBody{};
+		ParticleSim particleSim{};
+		ProceduralLightning proceduralLightning{};
+		ProceduralNightSky proceduralNightSky{};
+		ProceduralSun proceduralSun{};
+		HeatHaze heatHaze{};
+		Rainbows rainbows{};
+		CameraFX cameraFX{};
+		CapsuleShadows capsuleShadows{};
+		NeuralRendering neuralRendering{};
+		HairBacklighting hairBacklighting{};
+		NightEye nightEye{};
+		FurShells furShells{};
+		SnowDeformation snowDeformation{};
+		SceneManager sceneManager{};
+		AtmosphericOptics atmosphericOptics{};
 
 		namespace llf
 		{
@@ -121,6 +184,7 @@ namespace globals
 		float* deltaTime = nullptr;
 		RE::BSUtilityShader* utilityShader = nullptr;
 		RE::PlayerCharacter* player = nullptr;
+		RE::BGSGrassManager* grassManager = nullptr;
 		RE::Sky* sky = nullptr;
 		RE::UI* ui = nullptr;
 		RE::Calendar* calendar = nullptr;
@@ -130,7 +194,7 @@ namespace globals
 
 		RE::BSGraphics::PixelShader** currentPixelShader = nullptr;
 		RE::BSGraphics::VertexShader** currentVertexShader = nullptr;
-		REX::EnumSet<RE::BSGraphics::ShaderFlags, uint32_t>* stateUpdateFlags = nullptr;
+		REX::TEnumSet<RE::BSGraphics::ShaderFlags, uint32_t>* stateUpdateFlags = nullptr;
 
 		RE::Setting* bEnableLandFade = nullptr;
 		RE::Setting* bShadowsOnGrass = nullptr;
@@ -141,6 +205,13 @@ namespace globals
 
 		D3D11_MAPPED_SUBRESOURCE* mappedFrameBuffer = nullptr;
 		FrameBufferCache frameBufferCached{};
+		FrameBufferCache worldFrameBufferCached{};
+		uint32_t worldFrameBufferFrame = UINT32_MAX;
+
+		const FrameBufferCache& GetWorldFrameBuffer()
+		{
+			return worldFrameBufferFrame == globals::state->frameCount ? worldFrameBufferCached : frameBufferCached;
+		}
 	}
 
 	static void RefreshTES()
@@ -167,11 +238,14 @@ namespace globals
 	Deferred* deferred = nullptr;
 	Menu* menu = nullptr;
 	SIE::ShaderCache* shaderCache = nullptr;
-	WeatherManager* weatherManager = nullptr;
 	SceneSettingsManager* sceneSettingsManager = nullptr;
 
 	static Profiler profilerInstance;
 	Profiler* profiler = &profilerInstance;
+	static TerrainHeightMap terrainHeightMapInstance;
+	TerrainHeightMap* terrainHeightMap = &terrainHeightMapInstance;
+	static HiZPyramid hiZPyramidInstance;
+	HiZPyramid* hiZPyramid = &hiZPyramidInstance;
 
 	void OnInit()
 	{
@@ -179,7 +253,6 @@ namespace globals
 		state = State::GetSingleton();
 		menu = Menu::GetSingleton();
 		deferred = Deferred::GetSingleton();
-		weatherManager = WeatherManager::GetSingleton();
 		sceneSettingsManager = SceneSettingsManager::GetSingleton();
 	}
 
@@ -235,7 +308,10 @@ namespace globals
 		using namespace game;
 		RefreshTES();
 		player = RE::PlayerCharacter::GetSingleton();
+		grassManager = RE::BGSGrassManager::GetSingleton();
+		tes = RE::TES::GetSingleton();
 		sky = RE::Sky::GetSingleton();
+		calendar = RE::Calendar::GetSingleton();
 		utilityShader = RE::BSUtilityShader::GetSingleton();
 		imageSpaceManager = RE::ImageSpaceManager::GetSingleton();
 		bEnableVolumetricLighting = reinterpret_cast<bool*>(REL::RelocationID(527940, 414913).address());
@@ -261,8 +337,21 @@ namespace globals
 	void CacheFramebuffer()
 	{
 		using namespace game;
-		auto frameBuffer = (FrameBuffer*)mappedFrameBuffer->pData;
-		frameBufferCached.data = *frameBuffer;
+		static_assert(sizeof(FrameBuffer) % sizeof(__m128i) == 0);
+
+		auto* source = static_cast<__m128i*>(mappedFrameBuffer->pData);
+		auto* destination = reinterpret_cast<__m128i*>(&frameBufferCached.data);
+
+		if (reinterpret_cast<uintptr_t>(source) % alignof(__m128i) == 0) {
+			for (size_t i = 0; i < sizeof(FrameBuffer) / sizeof(__m128i); ++i)
+				_mm_storeu_si128(destination + i, _mm_stream_load_si128(source + i));
+		} else {
+			frameBufferCached.data = *reinterpret_cast<FrameBuffer*>(source);
+		}
+
+		if (features::reverseZ.FixupMappedFrameBuffer(frameBufferCached.data))
+			*reinterpret_cast<FrameBuffer*>(source) = frameBufferCached.data;
+
 		mappedFrameBuffer = nullptr;
 	}
 

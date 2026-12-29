@@ -3,13 +3,19 @@
 #include <FidelityFX/api/include/dx12/ffx_api_dx12.hpp>
 #include <dxgi1_6.h>
 
+#include "../../State.h"
 #include "../HDRDisplay.h"
+#include "../ScreenshotFeature.h"
 #include "../Upscaling.h"
 #include "FidelityFX.h"
 #include "Streamline.h"
+#include "Utils/D3D.h"
 
 void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter)
 {
+	if (d3d12Device)
+		return;
+
 	DX::ThrowIfFailed(D3D12CreateDevice(a_adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d12Device)));
 
 	D3D12_COMMAND_QUEUE_DESC queueDesc = {};
@@ -31,8 +37,8 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 {
 	CreateD3D12Device(adapter);
 
-	IDXGIFactory4* dxgiFactory;
-	DX::ThrowIfFailed(adapter->GetParent(IID_PPV_ARGS(&dxgiFactory)));
+	winrt::com_ptr<IDXGIFactory4> dxgiFactory;
+	DX::ThrowIfFailed(adapter->GetParent(IID_PPV_ARGS(dxgiFactory.put())));
 
 	// Runtime format negotiation for swap chain
 	DXGI_FORMAT attemptedFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -71,7 +77,7 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 	ffx::CreateContextDescFrameGenerationSwapChainForHwndDX12 ffxSwapChainDesc{};
 
 	ffxSwapChainDesc.desc = &swapChainDesc;
-	ffxSwapChainDesc.dxgiFactory = dxgiFactory;
+	ffxSwapChainDesc.dxgiFactory = dxgiFactory.get();
 	ffxSwapChainDesc.fullscreenDesc = nullptr;
 	ffxSwapChainDesc.gameQueue = commandQueue.get();
 	ffxSwapChainDesc.hwnd = a_swapChainDesc.OutputWindow;
@@ -108,6 +114,54 @@ void DX12SwapChain::CreateInterop()
 	swapChainProxy = new DXGISwapChainProxy(swapChain);
 
 	RecreateWrappedResources(swapChainDesc);
+	CreateFrameEndSwapChain();
+}
+
+void DX12SwapChain::CreateFrameEndSwapChain()
+{
+	constexpr UINT NVIDIA_VENDOR_ID = 0x10DE;
+
+	winrt::com_ptr<IDXGIDevice> dxgiDevice;
+	winrt::com_ptr<IDXGIAdapter> adapter;
+	DXGI_ADAPTER_DESC adapterDesc{};
+	if (FAILED(d3d11Device->QueryInterface(IID_PPV_ARGS(dxgiDevice.put()))) ||
+		FAILED(dxgiDevice->GetAdapter(adapter.put())) ||
+		FAILED(adapter->GetDesc(&adapterDesc))) {
+		logger::warn("[DX12SwapChain] No frame end swap chain: cannot read the adapter of the D3D11 device");
+		return;
+	}
+	if (adapterDesc.VendorId != NVIDIA_VENDOR_ID)
+		return;
+
+	// DXGI only takes a decoder texture with at least two slices here. Nothing is decoded or shown.
+	D3D11_TEXTURE2D_DESC textureDesc{};
+	textureDesc.Width = 64;
+	textureDesc.Height = 64;
+	textureDesc.MipLevels = 1;
+	textureDesc.ArraySize = 2;
+	textureDesc.Format = DXGI_FORMAT_NV12;
+	textureDesc.SampleDesc.Count = 1;
+	textureDesc.BindFlags = D3D11_BIND_DECODER;
+
+	winrt::com_ptr<IDXGIFactoryMedia> factory;
+	winrt::com_ptr<ID3D11Texture2D> texture;
+	winrt::com_ptr<IDXGIResource> resource;
+	HRESULT hr = adapter->GetParent(IID_PPV_ARGS(factory.put()));
+	if (SUCCEEDED(hr))
+		hr = d3d11Device->CreateTexture2D(&textureDesc, nullptr, texture.put());
+	if (SUCCEEDED(hr))
+		hr = texture->QueryInterface(IID_PPV_ARGS(resource.put()));
+	if (SUCCEEDED(hr)) {
+		Util::SetResourceName(texture.get(), "DX12SwapChain::FrameEnd");
+		// DXGI takes a null surface handle here. The SDK header marks it as optional, although its documentation says otherwise.
+		DXGI_DECODE_SWAP_CHAIN_DESC chainDesc{};
+		hr = factory->CreateDecodeSwapChainForCompositionSurfaceHandle(d3d11Device.get(), nullptr, &chainDesc,
+			resource.get(), nullptr, frameEndSwapChain.put());
+	}
+	if (FAILED(hr))
+		logger::warn("[DX12SwapChain] No frame end swap chain, fps may stay low after loading a save: 0x{:08X}", static_cast<uint32_t>(hr));
+	else
+		logger::info("[DX12SwapChain] Created the frame end swap chain (decode)");
 }
 
 void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)
@@ -124,11 +178,11 @@ void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)
 
 	// Build both replacements before releasing the active resources so a failed
 	// allocation cannot leave the proxy with only half of its interop textures.
-	auto newSwapChainBuffer = std::make_unique<WrappedResource>(texDesc11, d3d11Device.get(), d3d12Device.get());
+	auto newSwapChainBuffer = std::make_unique<WrappedResource>(texDesc11, d3d11Device.get(), d3d12Device.get(), "DX12SwapChain::SwapChainBuffer");
 
 	// UI buffer uses R8G8B8A8_UNORM - vanilla UI is SDR and 8-bit precision
 	texDesc11.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	auto newUiBuffer = std::make_unique<WrappedResource>(texDesc11, d3d11Device.get(), d3d12Device.get());
+	auto newUiBuffer = std::make_unique<WrappedResource>(texDesc11, d3d11Device.get(), d3d12Device.get(), "DX12SwapChain::UIBuffer");
 
 	delete swapChainBufferWrapped;
 	delete uiBufferWrapped;
@@ -138,6 +192,9 @@ void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)
 	const float clearColor[4]{};
 	d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, clearColor);
 	d3d11Context->ClearRenderTargetView(uiBufferWrapped->rtv, clearColor);
+
+	// Inputs prepared for the old buffers must not be interpolated into the new ones.
+	globals::features::upscaling.frameGenerationPrepared = false;
 }
 
 DXGISwapChainProxy* DX12SwapChain::GetSwapChainProxy()
@@ -192,14 +249,26 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 	// before CS records another copy.
 	swapChainBuffers[0] = nullptr;
 	swapChainBuffers[1] = nullptr;
+	const auto acquireBackBuffers = [&] {
+		HRESULT bufferResult = S_OK;
+		for (UINT i = 0; i < effectiveBufferCount && SUCCEEDED(bufferResult); i++)
+			bufferResult = swapChain->GetBuffer(i, IID_PPV_ARGS(swapChainBuffers[i].put()));
+		frameIndex = swapChain->GetCurrentBackBufferIndex();
+		return bufferResult;
+	};
 	const HRESULT result = swapChain->ResizeBuffers(effectiveBufferCount, width, height, format, flags);
-	if (FAILED(result))
+	if (FAILED(result)) {
+		// The old buffers are still the live ones, unless the device is gone; Present checks for that.
+		acquireBackBuffers();
 		return result;
+	}
 
 	DXGI_SWAP_CHAIN_DESC1 resizedDesc{};
 	const HRESULT descResult = swapChain->GetDesc1(&resizedDesc);
-	if (FAILED(descResult))
+	if (FAILED(descResult)) {
+		acquireBackBuffers();
 		return descResult;
+	}
 
 	const bool wrappedResourcesChanged = resizedDesc.Width != swapChainDesc.Width ||
 	                                     resizedDesc.Height != swapChainDesc.Height ||
@@ -208,15 +277,31 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 		RecreateWrappedResources(resizedDesc);
 	swapChainDesc = resizedDesc;
 
-	DX::ThrowIfFailed(swapChain->GetBuffer(0, IID_PPV_ARGS(swapChainBuffers[0].put())));
-	DX::ThrowIfFailed(swapChain->GetBuffer(1, IID_PPV_ARGS(swapChainBuffers[1].put())));
-	frameIndex = swapChain->GetCurrentBackBufferIndex();
+	DX::ThrowIfFailed(acquireBackBuffers());
 	return S_OK;
 }
 
 HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
+	// Null only when a failed resize could not get its buffers back.
+	if (!swapChainBuffers[frameIndex])
+		return DXGI_ERROR_DEVICE_REMOVED;
+
 	auto& upscaling = globals::features::upscaling;
+	auto* ui = globals::game::ui;
+	const bool presenting = !(Flags & DXGI_PRESENT_TEST);
+	const bool worldRendered = globals::state->worldRenderedThisFrame;
+	const bool loadingScreen = presenting && !worldRendered && ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
+	if (presenting && lastPresentWasLoadingScreen && worldRendered && ui) {
+		const auto fader = ui->GetMenu<RE::FaderMenu>();
+		if (fader && fader->GetRuntimeData().isActive) {
+			// The departing world can reach the proxy before the destination's black fade is drawn,
+			// so clear that frame and keep frame generation from interpolating towards it.
+			constexpr float black[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
+			d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, black);
+			upscaling.frameGenerationPrepared = false;
+		}
+	}
 
 	// Scale UI brightness BEFORE fence sync so the D3D11 UIBrightnessCS dispatch
 	// is covered by the D3D11→D3D12 fence. Without this, FidelityFX may read
@@ -225,6 +310,8 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	auto* hdr = globals::features::hdrDisplay.loaded ? &globals::features::hdrDisplay : nullptr;
 	if (hdr)
 		hdr->ScaleUIBrightnessForFG();
+
+	globals::features::screenshotFeature.ProcessCaptureRequest();
 
 	bool isHDR = hdr && hdr->settings.enableHDR;
 
@@ -244,19 +331,21 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		auto fakeSwapChain = swapChainBufferWrapped->resource.get();
 		auto realSwapChain = swapChainBuffers[frameIndex].get();
 		{
-			std::vector<D3D12_RESOURCE_BARRIER> barriers;
-			barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE));
-			barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST));
-			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+			const D3D12_RESOURCE_BARRIER barriers[] = {
+				CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+				CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
+			};
+			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
 		}
 
 		commandLists[frameIndex]->CopyResource(realSwapChain, fakeSwapChain);
 
 		{
-			std::vector<D3D12_RESOURCE_BARRIER> barriers;
-			barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
-			barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
-			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+			const D3D12_RESOURCE_BARRIER barriers[] = {
+				CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+				CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)
+			};
+			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
 		}
 	}
 
@@ -269,6 +358,8 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 	// Present the frame
 	DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+	if (presenting)
+		lastPresentWasLoadingScreen = loadingScreen;
 
 	// Wait for D3D12 to finish
 	fenceValue++;
@@ -280,12 +371,23 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	frameIndex = swapChain->GetCurrentBackBufferIndex();
 
 	float clearColor[4]{ 0, 0, 0, 0 };
-	d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, clearColor);
 	d3d11Context->ClearRenderTargetView(uiBufferWrapped->rtv, clearColor);
+
+	// Ends the D3D11 frame, see CreateFrameEndSwapChain. A refused Present only means earlier ones are still queued.
+	if (presenting && frameEndSwapChain) {
+		const HRESULT hr = frameEndSwapChain->PresentBuffer(0, 0, DXGI_PRESENT_DO_NOT_WAIT);
+		if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+			logger::warn("[DX12SwapChain] Frame end swap chain stopped, fps may stay low after loading a save: 0x{:08X}", static_cast<uint32_t>(hr));
+			frameEndSwapChain = nullptr;
+		}
+	}
 
 	// If VSync is disabled, use frame limiter to prevent tearing and optimise pacing
 	if (SyncInterval == 0)
 		upscaling.FrameLimiter();
+
+	// The next frame decides frame generation again in Main_PostProcessing.
+	upscaling.frameGenerationPrepared = false;
 
 	return S_OK;
 }
@@ -293,6 +395,8 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 HRESULT DX12SwapChain::GetDevice(REFIID uuid, void** ppDevice)
 {
 	if (uuid == __uuidof(ID3D11Device) || uuid == __uuidof(ID3D11Device1) || uuid == __uuidof(ID3D11Device2) || uuid == __uuidof(ID3D11Device3) || uuid == __uuidof(ID3D11Device4) || uuid == __uuidof(ID3D11Device5)) {
+		// COM out-pointers carry a reference the caller releases
+		d3d11Device->AddRef();
 		*ppDevice = d3d11Device.get();
 		return S_OK;
 	}
@@ -305,30 +409,7 @@ HANDLE DX12SwapChain::GetFrameLatencyWaitableObject()
 	return swapChain->GetFrameLatencyWaitableObject();
 }
 
-float DX12SwapChain::GetFrameTime() const
-{
-	// Calculate frame time based on swap chain presentation
-	static float lastPresentTime = 0.0f;
-	static float frameTime = 1.0f / 60.0f;  // Default to 60 fps
-	static LARGE_INTEGER frequency = {};
-	static LARGE_INTEGER currentTime = {};
-
-	if (frequency.QuadPart == 0) {
-		QueryPerformanceFrequency(&frequency);
-	}
-
-	QueryPerformanceCounter(&currentTime);
-	float time = static_cast<float>(currentTime.QuadPart) / static_cast<float>(frequency.QuadPart);
-
-	if (lastPresentTime > 0.0f) {
-		frameTime = time - lastPresentTime;
-	}
-	lastPresentTime = time;
-
-	return frameTime;
-}
-
-WrappedResource::WrappedResource(D3D11_TEXTURE2D_DESC a_texDesc, ID3D11Device5* a_d3d11Device, ID3D12Device* a_d3d12Device)
+WrappedResource::WrappedResource(D3D11_TEXTURE2D_DESC a_texDesc, ID3D11Device5* a_d3d11Device, ID3D12Device* a_d3d12Device, const std::string& a_name)
 {
 	// Create D3D11 shared texture directly instead of wrapping D3D12 resource
 	a_texDesc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
@@ -380,6 +461,17 @@ WrappedResource::WrappedResource(D3D11_TEXTURE2D_DESC a_texDesc, ID3D11Device5* 
 		rtvDesc.Texture2D.MipSlice = 0;
 		DX::ThrowIfFailed(a_d3d11Device->CreateRenderTargetView(resource11, &rtvDesc, &rtv));
 	}
+
+	if (!a_name.empty()) {
+		Util::SetResourceName(resource11, "%s", a_name.c_str());
+		resource->SetName(winrt::to_hstring(a_name).c_str());
+		if (srv)
+			Util::SetResourceName(srv, "%s SRV", a_name.c_str());
+		if (uav)
+			Util::SetResourceName(uav, "%s UAV", a_name.c_str());
+		if (rtv)
+			Util::SetResourceName(rtv, "%s RTV", a_name.c_str());
+	}
 }
 
 WrappedResource::~WrappedResource()
@@ -411,10 +503,17 @@ DXGISwapChainProxy::DXGISwapChainProxy(IDXGISwapChain4* a_swapChain)
 /****IUknown****/
 HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::QueryInterface(REFIID riid, void** ppvObj)
 {
-	auto ret = swapChain->QueryInterface(riid, ppvObj);
-	if (*ppvObj)
-		*ppvObj = this;
-	return ret;
+	if (!ppvObj)
+		return E_POINTER;
+
+	// The proxy only implements IDXGISwapChain; handing it out for IDXGISwapChain1+ would expose a short vtable
+	*ppvObj = nullptr;
+	if (riid != __uuidof(IUnknown) && riid != __uuidof(IDXGIObject) && riid != __uuidof(IDXGIDeviceSubObject) && riid != __uuidof(IDXGISwapChain))
+		return E_NOINTERFACE;
+
+	AddRef();
+	*ppvObj = this;
+	return S_OK;
 }
 
 ULONG STDMETHODCALLTYPE DXGISwapChainProxy::AddRef()
@@ -536,17 +635,23 @@ DX12SwapChain::BlurResources DX12SwapChain::GetBlurResources() const
 
 void DX12SwapChain::CreateSharedResources()
 {
+	// Runs again whenever the engine remakes its render targets, as after minimising the window. ResizeBuffers comes first and waits for the GPU.
+	for (auto** shared : { &depthBufferShared12, &motionVectorBufferShared12 }) {
+		delete *shared;
+		*shared = nullptr;
+	}
+
 	auto renderer = globals::game::renderer;
 
 	// Create depth buffer
 	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	D3D11_TEXTURE2D_DESC texDesc{};
-	main.texture->GetDesc(&texDesc);
+	REX::W32::AsReal(main.texture)->GetDesc(&texDesc);
 	texDesc.Format = DXGI_FORMAT_R32_FLOAT;
-	depthBufferShared12 = new WrappedResource(texDesc, d3d11Device.get(), d3d12Device.get());
+	depthBufferShared12 = new WrappedResource(texDesc, d3d11Device.get(), d3d12Device.get(), "DX12SwapChain::DepthBufferShared");
 
 	// Create motion vector buffer
 	auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
-	motionVector.texture->GetDesc(&texDesc);
-	motionVectorBufferShared12 = new WrappedResource(texDesc, d3d11Device.get(), d3d12Device.get());
+	REX::W32::AsReal(motionVector.texture)->GetDesc(&texDesc);
+	motionVectorBufferShared12 = new WrappedResource(texDesc, d3d11Device.get(), d3d12Device.get(), "DX12SwapChain::MotionVectorBufferShared");
 }
