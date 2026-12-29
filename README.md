@@ -4,7 +4,7 @@ Ryes Fork is a Skyrim graphics plugin built on [Bottled Shaders](https://github.
 
 ## Using Ryes Fork
 
-- **Microgeometry** adds close-range surface detail to matching Vyrthland AIO PBR 2K materials. Open **World → Materials → Microgeometry** to adjust stone, earth, woodland and sand separately.
+- **Microgeometry** adds close-range surface detail to matching materials. Open **World → Materials → Microgeometry** to adjust stone, earth, woodland and sand separately.
 - **Weather Director** adds moving rain fronts and temperature-dependent drying. **Experimental → Weather Director** also offers optional control of Skyrim weather selection.
 - **Workbench** groups the in-game controls by category. Press **End** to open it with the default key binding. Select the Ryes Fork wordmark to open the menu commands.
 
