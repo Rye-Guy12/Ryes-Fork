@@ -8,7 +8,7 @@ Ryes Fork is a Skyrim graphics plugin built on [Bottled Shaders](https://github.
 - **Weather Director** adds moving rain fronts and temperature-dependent drying. **Experimental → Weather Director** also offers optional control of Skyrim weather selection.
 - **Workbench** groups the in-game controls by category. Press **End** to open it with the default key binding. Select the Ryes Fork wordmark to open the menu commands.
 
-Enable one shader suite at a time. Ryes Fork keeps the `CommunityShaders.dll` plugin filename and shared settings paths. Disable Bottled Shaders and its standalone Vyrthland Microgeometry overlay when testing this build. Keep the Vyrthland textures installed.
+Enable one shader suite at a time. Ryes Fork keeps the `CommunityShaders.dll` plugin filename and shared settings paths. Disable Bottled Shaders and Community Shaders when testing this build.
 
 See the [feature and verification notes](Ryes-Fork.md), [installation guide](package/Ryes-Fork.txt) and [license](COPYING.txt).
 
@@ -223,10 +223,6 @@ Shaders are [GPL-3.0 with exceptions](#default) unless a file carries its own li
 
 - [Features Shaders](features)
 - [Package Shaders](package/Shaders/)
-
-### Icons
-
-- [Bottled Shaders Logo](package/Interface/CommunityShaders/Icons/Community%20Shaders%20Logo/) is not covered by the GPL-3.0 license. It is provided solely for personal use (e.g., building from source) and may only be used in unmodified form. There is no license for any other purpose or to distribute the logo. No trademark license is granted for the logo. Any use not expressly permitted is prohibited without the express written consent of the Community Shaders team.
 
 ### Trademarks
 
