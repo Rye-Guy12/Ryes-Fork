@@ -6,7 +6,7 @@ Built on [Bottled Shaders 2.2.0](https://github.com/InTheBottle/Bottled-Shaders/
 
 - The Ryes Fork Workbench, artwork and theme sit on the updated editor. Weather Director keeps Skyrim weather selection opt-in.
 - Microgeometry 0.1.0 is a native feature in World under Materials. Its three registers are appended to the shared feature buffer. Persistent controls are serialized through the main settings system. Debug colors only last for the session.
-- The deferred True PBR lighting shader checks the existing Vyrthland 2K packed maps. Two fixed mip-6 samples identify the supported material class. Replacement or resized textures may no longer match. No additional landscape assets are distributed.
+- The deferred True PBR lighting shader checks the existing texture maps. Two fixed mip-6 samples identify the supported material class. Replacement or resized textures may no longer match. No additional landscape assets are distributed.
 - Six terrain layers and two neighboring layers contribute according to their current blend weights. The direct path uses height-blended weights. Virtual terrain pages store the final blend, so close-range material matching uses the vertex weights and can differ at a mixed edge. Missing pages stay neutral. The bake pass and vertex shaders exclude the effect.
 - This is close-range shading and micro parallax. It leaves mesh shape, collision and the distance silhouette unchanged.
 
