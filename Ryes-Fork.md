@@ -1,4 +1,4 @@
-# Ryes Fork with Vyrthland Microgeometry
+# Ryes Fork with Microgeometry
 
 Built on [Bottled Shaders 2.2.0](https://github.com/InTheBottle/Bottled-Shaders/commit/37f048c6eefcde6b4c6db3d42a421ac72dc4a49d) and Community Shaders. The dev branch includes the December 29, 2026 Bottle-Compendium revision. [The packaged guide](package/Ryes-Fork.txt) describes profile switching, default settings and rollback.
 
